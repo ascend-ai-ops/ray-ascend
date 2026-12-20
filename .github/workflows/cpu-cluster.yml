@@ -1,0 +1,26 @@
+name: CPU Ray cluster
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cpu-ray-cluster
+  cancel-in-progress: false
+
+jobs:
+  cpu-cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run two isolated CPU nodes and train the policy
+        run: bash ci/cpu_cluster.sh
+      - name: Retain synthetic evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-report
+          path: cpu-report.json
+          if-no-files-found: error
+          retention-days: 3

@@ -1,0 +1,10 @@
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    RAY_USAGE_STATS_ENABLED=0 OPENBLAS_NUM_THREADS=1
+WORKDIR /work
+RUN pip install --no-cache-dir "ray==2.56.0" "numpy==2.2.6" && \
+    pip install --no-cache-dir "torch==2.7.1+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
+COPY ray_ascend ray_ascend
+COPY tests/__init__.py tests/test_capabilities.py tests/
+COPY ci/cpu_cluster.py .
+RUN python -m unittest -v tests.test_capabilities

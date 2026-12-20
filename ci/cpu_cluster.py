@@ -1,0 +1,169 @@
+"""Two-node CPU policy training, inference and on-policy RL smoke test."""
+
+import hashlib
+import json
+import os
+
+import ray
+import torch
+from torch import nn
+
+from ray_ascend.capabilities import snapshot
+
+
+def digest(model):
+    weights = model.weight.detach().contiguous().numpy().tobytes()
+    return hashlib.sha256(weights).hexdigest()
+
+
+def examples(seed, count):
+    return torch.randn(count, 2, generator=torch.Generator().manual_seed(seed))
+
+
+def reward_rule(context):
+    return (context.sum(dim=1) > 0).long()
+
+
+class Policy:
+    def __init__(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(1234)
+        self.model = nn.Linear(2, 2, bias=False)
+        nn.init.zeros_(self.model.weight)
+        self.version = 0
+
+    def info(self):
+        return {
+            "node": ray.get_runtime_context().get_node_id(),
+            "container": os.environ["HOSTNAME"],
+            "probe": snapshot(),
+        }
+
+
+@ray.remote(num_cpus=1, resources={"learner": 1}, max_restarts=0)
+class Learner(Policy):
+    def supervised(self):
+        # Warm start on a proxy for the eventual reward, using only feature 1.
+        x = examples(11, 512)
+        labels = (x[:, 0] > 0).long()
+        optimizer = torch.optim.SGD(self.model.parameters(), lr=0.4)
+        losses = []
+        for _ in range(12):
+            loss = nn.functional.cross_entropy(self.model(x), labels)
+            losses.append(loss.item())
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+        self.version += 1
+        return losses[0], losses[-1]
+
+    def checkpoint(self):
+        return self.version, self.model.weight.detach().tolist(), digest(self.model)
+
+    def update(self, batch):
+        version, fingerprint, rows, actions, rewards = batch
+        if version != self.version or fingerprint != digest(self.model):
+            return "stale"
+        x = torch.tensor(rows)
+        action = torch.tensor(actions)
+        reward = torch.tensor(rewards, dtype=torch.float32)
+        assert torch.equal(reward, (action == reward_rule(x)).float())
+        distribution = torch.distributions.Categorical(logits=self.model(x))
+        loss = -(distribution.log_prob(action) * (reward - 0.5)).mean()
+        assert torch.isfinite(loss)
+        self.model.zero_grad()
+        loss.backward()
+        with torch.no_grad():
+            self.model.weight.add_(self.model.weight.grad, alpha=-0.8)
+        self.version += 1
+        return "updated"
+
+
+@ray.remote(num_cpus=1, resources={"rollout": 1}, max_restarts=0)
+class Rollout(Policy):
+    @torch.no_grad()
+    def load(self, checkpoint):
+        version, weights, fingerprint = checkpoint
+        assert version == self.version + 1
+        self.model.weight.copy_(torch.tensor(weights))
+        assert digest(self.model) == fingerprint
+        self.version = version
+        return fingerprint
+
+    @torch.no_grad()
+    def sample(self):
+        x = examples(100 + self.version, 512)
+        actions = torch.distributions.Categorical(logits=self.model(x)).sample()
+        rewards = (actions == reward_rule(x)).long()
+        return (
+            self.version,
+            digest(self.model),
+            x.tolist(),
+            actions.tolist(),
+            rewards.tolist(),
+        )
+
+    @torch.no_grad()
+    def evaluate(self):
+        x = examples(9001, 2048)
+        logits = self.model(x)
+        target = reward_rule(x)
+        return {
+            "version": self.version,
+            "digest": digest(self.model),
+            "accuracy": (logits.argmax(1) == target).float().mean().item(),
+            "expected_reward": logits.softmax(1)[range(len(x)), target].mean().item(),
+        }
+
+
+def run():
+    ray.init(address="auto")
+    learner = Learner.remote()
+    rollout = Rollout.remote()
+    try:
+        workers = ray.get([learner.info.remote(), rollout.info.remote()], timeout=100)
+        assert len({w["container"] for w in workers}) == 2
+        assert len({w["node"] for w in workers}) == 2
+        assert all(w["probe"]["device_binding"] == "unverified" for w in workers)
+        initial = ray.get(rollout.evaluate.remote())
+        start, end = ray.get(learner.supervised.remote())
+        assert end < start
+        ray.get(rollout.load.remote(learner.checkpoint.remote()))
+        warm = ray.get(rollout.evaluate.remote())
+        assert warm["accuracy"] > initial["accuracy"]
+        for step in range(24):
+            batch = rollout.sample.remote()
+            assert ray.get(learner.update.remote(batch)) == "updated"
+            if step == 0:
+                before = ray.get(learner.checkpoint.remote())
+                assert ray.get(learner.update.remote(batch)) == "stale"
+                assert ray.get(learner.checkpoint.remote()) == before
+            ray.get(rollout.load.remote(learner.checkpoint.remote()))
+        final = ray.get(rollout.evaluate.remote())
+        assert final["version"] == 25
+        assert final["digest"] == ray.get(learner.checkpoint.remote())[2]
+        assert len({x["digest"] for x in (initial, warm, final)}) == 3
+        assert final["accuracy"] > warm["accuracy"]
+        assert final["expected_reward"] > warm["expected_reward"]
+        report = {
+            "schema": "cpu-bandit/v1",
+            "ray": ray.__version__,
+            "torch": torch.__version__,
+            "workers": workers,
+            "supervised_cross_entropy": [start, end],
+            "initial": initial,
+            "supervised": warm,
+            "reinforced": final,
+            "held_out": 2048,
+            "rl_samples": 24 * 512,
+            "stale_batch_rejected": True,
+        }
+        print("CPU_REPORT " + json.dumps(report, allow_nan=False), flush=True)
+    finally:
+        ray.kill(rollout)
+        ray.kill(learner)
+        ray.shutdown()
+
+
+if __name__ == "__main__":
+    run()
