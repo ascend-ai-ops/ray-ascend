@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from cpu_harness import VERSION, ToolHarness, verify
+from cpu_lease import ToolSlot
 from cpu_sequence import COPIES, STEPS, SequencePolicy, prompts
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
@@ -72,9 +73,14 @@ class Learner(Policy):
     def bind_harness(self, harness_id):
         self.harness_id = harness_id
 
+    def bind_ticket(self, ticket):
+        self.ticket = ticket
+
     def sequence_update(self, request, response):
         producer, data = request
-        executor, trace = response
+        executor, trace, ticket = response
+        if ticket != self.ticket:
+            return "wrong_attempt"
         if producer != self.rollout_id or executor != self.harness_id:
             return "retired"
         return self.sequence.update(data, trace)
@@ -210,14 +216,54 @@ def verify_sequence(learner, rollout, workers):
         assert identity not in {w["actor"] for w in workers}
         assert node == workers[1]["node"]
         ray.get(learner.bind_harness.remote(identity))
-        result = train_sequence(learner, rollout, harness)
+        slot = ToolSlot(identity)
+        result = train_sequence(learner, rollout, harness, slot)
+        assert slot.active is None
+        assert ray.available_resources().get("harness", 0) == 0
+        returned = [e for e in slot.events if e["status"] == "returned"]
+        assert [e["task"] for e in returned] == [
+            *(f"train-{i}" for i in range(STEPS)),
+            "held",
+        ]
+        assert slot.events[0]["status"] == "expired"
         result["harness"].update(actor=identity, node=node, version=VERSION)
-        return result
     finally:
-        ray.kill(harness)
+        ray.kill(harness, no_restart=True)
+    # Only the rollout node advertises this logical resource in the test.
+    deadline = time.monotonic() + 20
+    while ray.available_resources().get("harness", 0) < 1:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("tool capacity still reserved")
+        time.sleep(0.2)
+    result["harness"]["logical_slot_returned"] = True
+    return result
 
 
-def train_sequence(learner, rollout, harness):
+def leased_call(slot, harness, task, batch, *, inject_timeout=False):
+    # Only pure synthetic tools may be retried. Always drain the original
+    # invocation first, preserving the lease if completion is unknown.
+    late = None
+    for attempt in (1, 2):
+        delay = inject_timeout and attempt == 1
+        ticket = slot.issue(task, 10 if delay else 10000)
+        ref = harness.invoke.remote(batch, ticket, delay)
+        wait_expired = False
+        try:
+            receipt = ray.get(ref, timeout=slot.remaining())
+        except ray.exceptions.GetTimeoutError:
+            wait_expired = True
+            receipt = ray.get(ref, timeout=15)
+        executor, trace, returned_ticket = receipt
+        status = slot.finish(
+            returned_ticket, executor, len(trace[3]), wait_expired=wait_expired
+        )
+        if status == "returned":
+            return ref, late, ticket
+        late = ref
+    raise TimeoutError("no timely tool response")
+
+
+def train_sequence(learner, rollout, harness, slot):
     initial = ray.get(rollout.sequence_eval.remote())
     start, end = ray.get(learner.sequence_train.remote())
     assert end < start
@@ -229,9 +275,16 @@ def train_sequence(learner, rollout, harness):
     rewarded = 0
     for step in range(STEPS):
         batch = rollout.sequence_sample.remote()
-        response = harness.invoke.remote(batch)
+        response, late, ticket = leased_call(
+            slot, harness, f"train-{step}", batch, inject_timeout=step == 0
+        )
+        ray.get(learner.bind_ticket.remote(ticket))
         if step == 0:
+            assert late is not None and ticket[1] == 2
             before = ray.get(learner.sequence_checkpoint.remote())[:2]
+            verdict = ray.get(learner.sequence_update.remote(batch, late))
+            assert verdict == "wrong_attempt"
+            assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
             forged = deepcopy(ray.get(response))
             forged[1][3][0][3] += 1
             invalid = ray.get(learner.sequence_update.remote(batch, forged))
@@ -256,7 +309,9 @@ def train_sequence(learner, rollout, harness):
     assert final["exact_matches"] >= warm["exact_matches"]
     assert final["expected_reward"] > warm["expected_reward"]
     producer, held = ray.get(rollout.sequence_sample.remote(True))
-    executor, trace = ray.get(harness.invoke.remote((producer, held)))
+    evaluation, _, ticket = leased_call(slot, harness, "held", (producer, held))
+    executor, trace, returned = ray.get(evaluation)
+    assert returned == ticket
     assert executor == ray.get(harness.identity.remote())[0]
     assert held[:2] == (final["version"], final["digest"])
     rewards, held_calls = verify(held, trace, prompts(True).tolist())
@@ -270,6 +325,8 @@ def train_sequence(learner, rollout, harness):
             "held_calls": held_calls,
             "held_successes": sum(rewards),
             "tampered_result_rejected": True,
+            "late_attempt_rejected": True,
+            "leases": slot.events,
         },
         "initial": initial,
         "supervised": warm,

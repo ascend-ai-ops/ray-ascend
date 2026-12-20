@@ -112,3 +112,23 @@ all its nodes. The workflow compares projected placement with observed
 actor identities and fails on disagreement. It also checks insufficient
 CPU, expiration, tenant mismatch and missing failure-domain evidence.
 No customer scheduler or physical cluster is contacted.
+
+## Synthetic tool leases and bounded retries
+
+The driver leases one serial tool slot per batch, using its own monotonic
+clock. A timed-out call retains the slot until its matching receipt arrives.
+An unresolved drain fails the run without reissuing the command. A confirmed
+late result permits one retry of the same read-only batch with a new ticket.
+The learner accepts only the current ticket and checks the model revision,
+producer, executor and trajectory independently.
+
+The first training response is deliberately delayed by 100 ms against a
+10 ms lease. The driver drains it, retries the original sample and submits
+the late response as a negative test before applying the timely update.
+Both attempts count toward tool work. Only one enters training. The report
+lists terminal attempts, including the separate held-out batch, and checks
+that Ray returns the logical Harness resource after the actor exits.
+
+The in-memory ledger covers a single driver lifetime. It cannot guarantee
+recovery from driver loss, physical resource release or exactly-once
+execution of side-effecting tools. No side-effecting tools are enabled.

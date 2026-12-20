@@ -29,7 +29,7 @@ class HarnessTests(unittest.TestCase):
     def test_scope_and_completeness(self):
         harness = ToolHarness("current")
         with self.assertRaises(ValueError):
-            harness.invoke(("retired", self.batch))
+            harness.invoke(("retired", self.batch), ("test", 1, "id"))
         name, version, digest, events = execute(self.batch)
         for bad in (
             ("other", version, digest, events),

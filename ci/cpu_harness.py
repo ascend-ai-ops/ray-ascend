@@ -1,5 +1,6 @@
 """Allowlisted, deterministic tools for the synthetic CPU cluster workload."""
 
+import time
 from collections import Counter
 
 VERSION = "table-harness/v1"
@@ -77,8 +78,11 @@ class ToolHarness:
         ctx = ray.get_runtime_context()
         return ctx.get_actor_id(), ctx.get_node_id()
 
-    def invoke(self, request):
+    def invoke(self, request, ticket, delay=False):
         producer, batch = request
         if producer != self.producer:
             raise ValueError("unexpected rollout actor")
-        return self.identity()[0], execute(batch)
+        trace = execute(batch)
+        if delay:
+            time.sleep(0.1)  # Simulate a late response after a completed tool call.
+        return self.identity()[0], trace, ticket
