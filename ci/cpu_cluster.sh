@@ -54,4 +54,12 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
         tools = seq["harness"]
         print("\nVerified tool calls", sum(tools["train_calls"].values()), file=out)
         print("Held-out successes", tools["held_successes"], file=out)
+        trial = seq["portfolio"]
+        print("\nPaired scheduling test with a separate tool budget\n", file=out)
+        print("|Policy|Calls|Expired|Retries|Succeeded|Protected|", file=out)
+        print("|---|---:|---:|---:|---:|---:|", file=out)
+        for name, total in trial["totals"].items():
+            keys = ("calls", "expired", "retried", "success", "protected")
+            print("|" + name + "|" + "|".join(str(total[k]) for k in keys) + "|", file=out)
+        print("\nShadow recommendation", trial["recommendation"], file=out)
 PY

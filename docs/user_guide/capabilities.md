@@ -148,6 +148,30 @@ The deterministic shadow review compares the supervised and reinforced
 checkpoints, including held-out command regressions. The strategy record
 accounts for 16 batches of 384 commands, a maximum of one additional
 batch for fault injection, and 32 evaluation commands. This is a command
-budget only. No independent equal-budget strategy pair was run, so the
-strategy score stays unset. No review model is called, no RSI ledger is
+budget only. The separate scheduling experiment below never contributes to
+training or the strategy ledger. No review model is called, no RSI ledger is
 modified and no deployment or promotion can be authorized by this report.
+
+## Paired scheduling trial
+
+Freeze the 32 final greedy commands, model and Harness versions, actor identities
+and fault schedule before the first call. Reuse this exact input for two
+schedulers on the same Harness actor. Each window has eight groups of four
+commands and stops when its queue is empty or nine attempts have completed.
+Group 1 (zero-based) represents protected work. Both policies drain an expired
+call before continuing and allow at most one retry per group.
+
+* The reference retries immediately. The candidate puts retries after new work.
+* The steady window has no injected fault. In the transient window the first
+  attempts of groups 0 and 1 expire. The persistent window also expires the
+  second attempt of group 1 if issued. Reverse policy order in the middle window.
+* Charge every command including expired calls. Verify receipts independently.
+  Only timely, correct commands count once. Unexpected timeouts, missing
+  receipts and unequal costs invalidate the comparison.
+* Reject any candidate that loses protected work in any window or loses total
+  successes. Otherwise request another trial. No automatic adoption or credit.
+
+The cap is 108 tool calls per arm, separate from the 6,560-call training and
+evaluation budget. Equal tool calls do not imply equal wall time or compute.
+These are repeated synthetic scheduling windows over the same held-out commands.
+They do not constitute independent replication on unseen customer workloads.

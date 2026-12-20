@@ -14,6 +14,7 @@ from torch import nn
 
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
+from cpu_portfolio import compare
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
 from ray_ascend.actor_survey import ActorSurvey
@@ -246,24 +247,30 @@ def verify_sequence(learner, rollout, workers):
     return result
 
 
+def tool_attempt(slot, harness, task, batch, delay):
+    ticket = slot.issue(task, 10 if delay else 10000)
+    ref = harness.invoke.remote(batch, ticket, delay)
+    wait_expired = False
+    try:
+        receipt = ray.get(ref, timeout=slot.remaining())
+    except ray.exceptions.GetTimeoutError:
+        wait_expired = True
+        receipt = ray.get(ref, timeout=15)
+    executor, trace, returned_ticket = receipt
+    status = slot.finish(
+        returned_ticket, executor, len(trace[3]), wait_expired=wait_expired
+    )
+    return status, ref, receipt
+
+
 def leased_call(slot, harness, task, batch, *, inject_timeout=False):
     # Only pure synthetic tools may be retried. Always drain the original
     # invocation first, preserving the lease if completion is unknown.
     late = None
     for attempt in (1, 2):
         delay = inject_timeout and attempt == 1
-        ticket = slot.issue(task, 10 if delay else 10000)
-        ref = harness.invoke.remote(batch, ticket, delay)
-        wait_expired = False
-        try:
-            receipt = ray.get(ref, timeout=slot.remaining())
-        except ray.exceptions.GetTimeoutError:
-            wait_expired = True
-            receipt = ray.get(ref, timeout=15)
-        executor, trace, returned_ticket = receipt
-        status = slot.finish(
-            returned_ticket, executor, len(trace[3]), wait_expired=wait_expired
-        )
+        status, ref, receipt = tool_attempt(slot, harness, task, batch, delay)
+        ticket = receipt[2]
         if status == "returned":
             return ref, late, ticket
         late = ref
@@ -338,9 +345,17 @@ def train_sequence(learner, rollout, harness, slot):
     assert held[:2] == (final["version"], final["digest"])
     rewards, held_calls = verify(held, trace, prompts(True).tolist())
     assert sum(rewards) == final["exact_matches"]
+
+    def invoke(trial_slot, task, request, delay):
+        status, _, receipt = tool_attempt(trial_slot, harness, task, request, delay)
+        return status, receipt
+
+    portfolio = compare((producer, held), executor, invoke, time.monotonic_ns)
+    assert ray.get(learner.sequence_checkpoint.remote())[:2] == held[:2]
     assert sum(calls.values()) == STEPS * COPIES * len(prompts(False))
     return {
         "schema": "cpu-sequence/v1",
+        "portfolio": portfolio,
         "behavior": {
             "schema": "cpu-behavior/v1",
             "updated_batches": len(errors),

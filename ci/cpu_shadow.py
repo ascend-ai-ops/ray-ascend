@@ -58,7 +58,7 @@ def review(seq):
         elif after > before:
             decision = "retest"
 
-    return {
+    report = {
         "schema": "cpu-shadow/v1",
         "campaign": {
             "decision": decision,
@@ -78,3 +78,13 @@ def review(seq):
         "executed_model_review": False,
         "auto_promote": False,
     }
+    if "portfolio" in seq:
+        comparison = seq["portfolio"]
+        costs = report["strategy"]
+        costs["comparison_calls"] = sum(
+            arm["calls"] for arm in comparison["totals"].values()
+        )
+        costs["all_sequence_calls"] = observed + costs["comparison_calls"]
+        costs["shadow_recommendation"] = comparison["recommendation"]
+        costs["missing"] = "independent_replication_on_unseen_workloads"
+    return report
