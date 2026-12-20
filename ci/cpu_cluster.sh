@@ -44,4 +44,11 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
         for stage in ("initial", "supervised", "reinforced"):
             row = report[stage]
             print(f"|{stage}|{row['accuracy']:.4f}|{row['expected_reward']:.4f}|", file=out)
+        seq = report["sequence"]
+        print("\nCausal Transformer, two-token synthetic commands\n", file=out)
+        print("|Stage|Exact matches|Expected reward|\n|---|---:|---:|", file=out)
+        for stage in ("initial", "supervised", "reinforced"):
+            row = seq[stage]
+            matched = f"{row['exact_matches']}/{seq['held_out']}"
+            print(f"|{stage}|{matched}|{row['expected_reward']:.4f}|", file=out)
 PY

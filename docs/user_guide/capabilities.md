@@ -50,3 +50,23 @@ retains its state in memory. Node loss and durable recovery remain untested.
 
 Run `python -m unittest tests.test_capabilities tests.test_actor_survey`
 to check scope, duplicate coverage, expiration, and mixed registry states.
+
+## Causal token policy on the same two CPU nodes
+
+After the bandit checks, the learner and replacement rollout actor run a
+separate decoder from scratch. The prompt encodes a tool, destination,
+context and delimiter. The decoder emits two tokens autoregressively.
+Only a fully correct tool and destination pair earns a reward. The test
+does not call real tools or download model weights.
+
+The workflow trains on 96 combinations with label-smoothed supervision
+and then 16 on-policy REINFORCE updates. Each update uses four independent
+samples per training prompt. Both workers compute rewards, and the learner
+rejects a stale batch before applying gradients. Versioned checkpoints
+transfer over Ray. No checkpoint leaves the containers.
+
+The report keeps 32 disjoint prompt combinations for evaluation. It
+records greedy exact matches and the joint probability of the correct
+sequence averaged across these prompts. This probability is the expected
+binary reward under sampling. The task measures structured copying and
+the training pipeline, with no claim of natural language understanding.

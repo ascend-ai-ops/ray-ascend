@@ -8,6 +8,7 @@ import ray
 import torch
 from torch import nn
 
+from cpu_sequence import COPIES, STEPS, SequencePolicy, prompts
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
 
@@ -32,6 +33,7 @@ class Policy:
         self.model = nn.Linear(2, 2, bias=False)
         nn.init.zeros_(self.model.weight)
         self.version = 0
+        self.sequence = SequencePolicy()
 
     def identity(self):
         return ray.get_runtime_context().get_actor_id()
@@ -49,6 +51,18 @@ class Policy:
 
 @ray.remote(num_cpus=1, resources={"learner": 1}, max_restarts=0)
 class Learner(Policy):
+    def sequence_train(self):
+        return self.sequence.supervised()
+
+    def sequence_checkpoint(self):
+        return self.sequence.checkpoint()
+
+    def sequence_update(self, batch):
+        producer, data = batch
+        if producer != self.rollout_id:
+            return "retired"
+        return self.sequence.update(data)
+
     def supervised(self):
         # Warm start on a proxy for the eventual reward, using only feature 1.
         x = examples(11, 512)
@@ -93,6 +107,15 @@ class Learner(Policy):
 
 @ray.remote(num_cpus=1, resources={"rollout": 1}, max_restarts=0)
 class Rollout(Policy):
+    def sequence_load(self, checkpoint):
+        return self.sequence.install(checkpoint)
+
+    def sequence_sample(self):
+        return self.identity(), self.sequence.sample()
+
+    def sequence_eval(self):
+        return self.sequence.evaluate()
+
     def load(self, checkpoint):
         assert checkpoint[0] == self.version + 1
         return self._install(checkpoint)
@@ -161,6 +184,44 @@ def survey(learner, rollout, retired=None):
     return workers, summary
 
 
+def verify_sequence(learner, rollout):
+    initial = ray.get(rollout.sequence_eval.remote())
+    start, end = ray.get(learner.sequence_train.remote())
+    assert end < start
+    ray.get(rollout.sequence_load.remote(learner.sequence_checkpoint.remote()))
+    warm = ray.get(rollout.sequence_eval.remote())
+    assert warm["version"] == 1
+    assert warm["exact_matches"] > initial["exact_matches"]
+    for step in range(STEPS):
+        batch = rollout.sequence_sample.remote()
+        result = ray.get(learner.sequence_update.remote(batch))
+        assert result == "updated"
+        if step == 0:
+            before = ray.get(learner.sequence_checkpoint.remote())[:2]
+            replay = ray.get(learner.sequence_update.remote(batch))
+            assert replay == "stale"
+            assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
+        weights = learner.sequence_checkpoint.remote()
+        synced = ray.get(rollout.sequence_load.remote(weights))
+    final = ray.get(rollout.sequence_eval.remote())
+    assert final["version"] == STEPS + 1 and final["digest"] == synced
+    assert len({row["digest"] for row in (initial, warm, final)}) == 3
+    assert final["exact_matches"] >= warm["exact_matches"]
+    assert final["expected_reward"] > warm["expected_reward"]
+    return {
+        "schema": "cpu-sequence/v1",
+        "initial": initial,
+        "supervised": warm,
+        "reinforced": final,
+        "smoothed_cross_entropy": [start, end],
+        "train_prompts": len(prompts(False)),
+        "held_out": len(prompts(True)),
+        "rl_sequences": STEPS * COPIES * len(prompts(False)),
+        "tokens_per_sequence": 2,
+        "stale_batch_rejected": True,
+    }
+
+
 def run():
     if not __debug__:
         raise RuntimeError("CPU verification requires assertions")
@@ -215,6 +276,7 @@ def run():
         assert final["expected_reward"] > warm["expected_reward"]
         report = {
             "schema": "cpu-bandit/v1",
+            "sequence": verify_sequence(learner, rollout),
             "ray": ray.__version__,
             "torch": torch.__version__,
             "workers": workers,
