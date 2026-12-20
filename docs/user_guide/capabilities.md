@@ -29,3 +29,24 @@ not establish which implementation owns a name or which devices it supports.
 A planner must obtain independent evidence before admitting work.
 
 Run `python -m unittest tests.test_capabilities` for local contract checks.
+
+## Collecting a bounded actor survey
+
+Create `ActorSurvey` in the driver with a role-to-actor-ID mapping and a
+timeout in milliseconds. Send each actor its own `request(role)` over the
+trusted RPC channel. Return the request, role, runtime actor ID and fresh
+process snapshot as the `request`, `role`, `actor` and `probe` fields.
+Call `summarize` with exactly one response per role. The driver measures
+elapsed time on one monotonic clock. Discard the survey on membership
+changes, process restarts or timeout. The historical summary carries no
+authority to place work or choose a transport. Request IDs correlate
+responses within a trusted deployment and do not authenticate peers.
+
+The CPU workflow replaces the rollout actor after twelve policy updates,
+checks the retired report and a delayed batch against the new membership,
+reloads version 13 from the surviving learner and continues to version 25.
+It exercises a controlled actor replacement within one host. The learner
+retains its state in memory. Node loss and durable recovery remain untested.
+
+Run `python -m unittest tests.test_capabilities tests.test_actor_survey`
+to check scope, duplicate coverage, expiration, and mixed registry states.

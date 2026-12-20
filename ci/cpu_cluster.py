@@ -8,6 +8,7 @@ import ray
 import torch
 from torch import nn
 
+from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
 
 
@@ -32,8 +33,14 @@ class Policy:
         nn.init.zeros_(self.model.weight)
         self.version = 0
 
-    def info(self):
+    def identity(self):
+        return ray.get_runtime_context().get_actor_id()
+
+    def info(self, role, request):
         return {
+            "actor": self.identity(),
+            "request": request,
+            "role": role,
             "node": ray.get_runtime_context().get_node_id(),
             "container": os.environ["HOSTNAME"],
             "probe": snapshot(),
@@ -60,8 +67,13 @@ class Learner(Policy):
     def checkpoint(self):
         return self.version, self.model.weight.detach().tolist(), digest(self.model)
 
+    def enroll(self, actor_id):
+        self.rollout_id = actor_id
+
     def update(self, batch):
-        version, fingerprint, rows, actions, rewards = batch
+        producer, version, fingerprint, rows, actions, rewards = batch
+        if producer != self.rollout_id:
+            return "retired"
         if version != self.version or fingerprint != digest(self.model):
             return "stale"
         x = torch.tensor(rows)
@@ -81,10 +93,17 @@ class Learner(Policy):
 
 @ray.remote(num_cpus=1, resources={"rollout": 1}, max_restarts=0)
 class Rollout(Policy):
-    @torch.no_grad()
     def load(self, checkpoint):
+        assert checkpoint[0] == self.version + 1
+        return self._install(checkpoint)
+
+    def restore(self, checkpoint):
+        assert self.version == 0 and checkpoint[0] > 0
+        return self._install(checkpoint)
+
+    @torch.no_grad()
+    def _install(self, checkpoint):
         version, weights, fingerprint = checkpoint
-        assert version == self.version + 1
         self.model.weight.copy_(torch.tensor(weights))
         assert digest(self.model) == fingerprint
         self.version = version
@@ -93,9 +112,11 @@ class Rollout(Policy):
     @torch.no_grad()
     def sample(self):
         x = examples(100 + self.version, 512)
+        torch.manual_seed(10000 + self.version)
         actions = torch.distributions.Categorical(logits=self.model(x)).sample()
         rewards = (actions == reward_rule(x)).long()
         return (
+            self.identity(),
             self.version,
             digest(self.model),
             x.tolist(),
@@ -116,6 +137,30 @@ class Rollout(Policy):
         }
 
 
+def survey(learner, rollout, retired=None):
+    actors = {"learner": learner, "rollout": rollout}
+    ids = ray.get([actor.identity.remote() for actor in actors.values()], timeout=90)
+    current = ActorSurvey(dict(zip(actors, ids)), timeout_ms=10000)
+    workers = ray.get(
+        [a.info.remote(role, current.request(role)) for role, a in actors.items()],
+        timeout=10,
+    )
+    if retired is not None:
+        assert retired["actor"] != workers[1]["actor"]
+        try:
+            current.summarize([workers[0], retired])
+        except ValueError as error:
+            assert str(error) == "wrong actor or observation round"
+        else:
+            raise AssertionError("retired worker evidence reused")
+    summary = current.summarize(workers)
+    assert summary["selected_backend"] is None
+    assert len({w["container"] for w in workers}) == 2
+    assert len({w["node"] for w in workers}) == 2
+    ray.get(learner.enroll.remote(ids[1]))
+    return workers, summary
+
+
 def run():
     if not __debug__:
         raise RuntimeError("CPU verification requires assertions")
@@ -123,10 +168,7 @@ def run():
     learner = Learner.remote()
     rollout = Rollout.remote()
     try:
-        workers = ray.get([learner.info.remote(), rollout.info.remote()], timeout=100)
-        assert len({w["container"] for w in workers}) == 2
-        assert len({w["node"] for w in workers}) == 2
-        assert all(w["probe"]["device_binding"] == "unverified" for w in workers)
+        workers, original = survey(learner, rollout)
         initial = ray.get(rollout.evaluate.remote())
         start, end = ray.get(learner.supervised.remote())
         assert end < start
@@ -134,6 +176,28 @@ def run():
         warm = ray.get(rollout.evaluate.remote())
         assert warm["accuracy"] > initial["accuracy"]
         for step in range(24):
+            if step == 12:
+                # Replace our own synthetic sampler at a model-version boundary.
+                checkpoint = ray.get(learner.checkpoint.remote())
+                orphan = ray.get(rollout.sample.remote())
+                retired = workers[1]
+                assert orphan[:3] == (retired["actor"], checkpoint[0], checkpoint[2])
+                ray.kill(rollout, no_restart=True)
+                rollout = Rollout.remote()
+                workers, fresh = survey(learner, rollout, retired)
+                assert fresh["actors"]["learner"] == original["actors"]["learner"]
+                restored = ray.get(rollout.restore.remote(checkpoint))
+                assert restored == checkpoint[2]
+                rejection = ray.get(learner.update.remote(orphan))
+                assert rejection == "retired"
+                assert ray.get(learner.checkpoint.remote()) == checkpoint
+                recovery = {
+                    "version": checkpoint[0],
+                    "learner_digest": checkpoint[2],
+                    "restored_digest": restored,
+                    "retired_report_rejected": True,
+                    "retired_batch_rejected": True,
+                }
             batch = rollout.sample.remote()
             result = ray.get(learner.update.remote(batch))
             assert result == "updated"
@@ -154,12 +218,15 @@ def run():
             "ray": ray.__version__,
             "torch": torch.__version__,
             "workers": workers,
+            "surveys": [original, fresh],
+            "recovery": recovery,
             "supervised_cross_entropy": [start, end],
             "initial": initial,
             "supervised": warm,
             "reinforced": final,
             "held_out": 2048,
             "rl_samples": 24 * 512,
+            "discarded_rollout_samples": len(orphan[3]),
             "stale_batch_rejected": True,
         }
         print("CPU_REPORT " + json.dumps(report, allow_nan=False), flush=True)
