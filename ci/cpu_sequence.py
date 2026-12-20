@@ -1,6 +1,7 @@
 """CPU-only causal policy for a synthetic two-token Harness command."""
 
 import hashlib
+import math
 from itertools import product
 
 import torch
@@ -10,6 +11,31 @@ from cpu_harness import verify
 
 STEPS = 16
 COPIES = 4
+LOGP_TOLERANCE = 1e-5
+
+
+def behavior_error(batch, behavior, computed):
+    """Compare selected-token likelihoods at the same policy and prefix."""
+    if not isinstance(behavior, dict):
+        return None
+    if (
+        behavior.get("schema") != "cpu-behavior/v1"
+        or type(behavior.get("version")) is not int
+        or behavior["version"] != batch[0]
+        or behavior.get("checkpoint") != batch[1]
+    ):
+        return None
+    values = behavior.get("token_logp")
+    if type(values) is not list or len(values) != len(batch[2]):
+        return None
+    for row in values:
+        if type(row) is not list or len(row) != 2:
+            return None
+        if any(type(x) is not float or not math.isfinite(x) or x > 0 for x in row):
+            return None
+    observed = torch.tensor(values, dtype=torch.float64)
+    delta = (computed.detach().double() - observed).abs().max().item()
+    return delta if math.isfinite(delta) and delta <= LOGP_TOLERANCE else None
 
 
 def prompts(held_out):
@@ -55,16 +81,22 @@ class Decoder(nn.Module):
         return logits.log_softmax(-1).gather(2, actions.unsqueeze(2)).squeeze(2)
 
     @torch.no_grad()
-    def generate(self, rows, greedy=False):
+    def generate(self, rows, greedy=False, record=False):
         sequence = rows
+        selected = []
         for _ in range(2):
             logits = self(sequence)[:, -1]
             if greedy:
                 token = logits.argmax(-1, keepdim=True)
             else:
                 token = torch.multinomial(logits.softmax(-1), num_samples=1)
+            if record:
+                selected.append(logits.log_softmax(-1).gather(1, token))
             sequence = torch.cat((sequence, token), dim=1)
-        return sequence[:, -2:]
+        actions = sequence[:, -2:]
+        if record:
+            return actions, torch.cat(selected, dim=1)
+        return actions
 
 
 def fingerprint(model):
@@ -122,10 +154,19 @@ class SequencePolicy:
     def sample(self, held_out=False):
         rows = prompts(True) if held_out else prompts(False).repeat(COPIES, 1)
         torch.manual_seed(90000 + self.version)
-        actions = self.model.generate(rows, greedy=held_out)
-        return self.version, fingerprint(self.model), rows.tolist(), actions.tolist()
+        actions, logp = self.model.generate(rows, greedy=held_out, record=True)
+        digest = fingerprint(self.model)
+        batch = self.version, digest, rows.tolist(), actions.tolist()
+        if held_out:
+            return batch, None
+        return batch, {
+            "schema": "cpu-behavior/v1",
+            "version": self.version,
+            "checkpoint": digest,
+            "token_logp": logp.tolist(),
+        }
 
-    def update(self, batch, trace):
+    def update(self, batch, trace, behavior):
         version, digest, _, tokens = batch
         if version != self.version or digest != fingerprint(self.model):
             return "stale"
@@ -136,14 +177,18 @@ class SequencePolicy:
             return "invalid"
         actions = torch.tensor(tokens)
         reward = torch.tensor(rewards, dtype=torch.float32)
-        log_prob = self.model.log_probs(rows, actions).sum(1)
+        computed = self.model.log_probs(rows, actions)
+        error = behavior_error(batch, behavior, computed)
+        if error is None:
+            return "invalid_behavior"
+        log_prob = computed.sum(1)
         loss = -((reward - 0.5) * log_prob).mean()
         self.optimizer.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
         self.optimizer.step()
         self.version += 1
-        return "updated", counts, sum(rewards)
+        return "updated", counts, sum(rewards), error
 
     @torch.no_grad()
     def evaluate(self):

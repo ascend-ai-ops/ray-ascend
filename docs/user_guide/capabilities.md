@@ -132,3 +132,22 @@ that Ray returns the logical Harness resource after the actor exits.
 The in-memory ledger covers a single driver lifetime. It cannot guarantee
 recovery from driver loss, physical resource release or exactly-once
 execution of side-effecting tools. No side-effecting tools are enabled.
+
+## On-policy evidence and shadow review
+
+The rollout actor sends selected-token log probabilities in a separate Ray
+object to the learner. The tool actor receives only the existing command
+batch. The learner checks the behavior version and weight digest, then
+recomputes each probability on its own causal prefix before using a batch.
+The fixed CPU tolerance is 0.00001 in absolute log probability. A changed
+value must leave the checkpoint unchanged. Held-out commands supply no
+training probabilities. This internal trajectory contract still requires
+a separate integration test against the selected AgentRL implementation.
+
+The deterministic shadow review compares the supervised and reinforced
+checkpoints, including held-out command regressions. The strategy record
+accounts for 16 batches of 384 commands, a maximum of one additional
+batch for fault injection, and 32 evaluation commands. This is a command
+budget only. No independent equal-budget strategy pair was run, so the
+strategy score stays unset. No review model is called, no RSI ledger is
+modified and no deployment or promotion can be authorized by this report.

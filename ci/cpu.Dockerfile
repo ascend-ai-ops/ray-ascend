@@ -9,4 +9,5 @@ COPY tests/__init__.py tests/test_capabilities.py tests/test_actor_survey.py tes
 COPY ci/cpu_cluster.py ci/cpu_sequence.py ci/test_cpu_sequence.py .
 COPY ci/cpu_harness.py ci/test_cpu_harness.py .
 COPY ci/cpu_lease.py ci/test_cpu_lease.py .
-RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_harness test_cpu_lease
+COPY ci/cpu_shadow.py ci/test_cpu_shadow.py .
+RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_harness test_cpu_lease test_cpu_shadow
