@@ -192,3 +192,19 @@ The report records identifiers, byte counts and digests for accepted batches.
 It excludes raw trajectories. The held-out evaluation uses the original tool path
 and never enters this training interface. This is a local adapter boundary for
 future AgentRL integration, with no external trainer, service or Ascend device.
+
+## Same-run transport control
+
+On the same CPU learner, initialize two separate models with the same seed.
+Train both independently through supervised warm-up. For each accepted step
+the primary model consumes JSON. A second model uses the original Ray objects
+from the rollout and tool actors, with the same timely receipt and per-token
+behavior. Require identical training outcomes, weights and Adam state before
+sending updated weights to the rollout actor. Compare final held-out metrics
+with the rollout actor and stop on any divergence.
+
+This control adds one supervised run and 16 optimizer steps. It reuses existing
+observations, incurs zero additional tool calls and earns no strategy credit.
+It checks transport equivalence in one process. It cannot explain differences
+between hosted machines or establish independent generalization. The report
+includes the local CPU capability class and thread count for later comparison.

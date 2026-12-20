@@ -51,6 +51,10 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             row = seq[stage]
             matched = f"{row['exact_matches']}/{seq['held_out']}"
             print(f"|{stage}|{matched}|{row['expected_reward']:.4f}|", file=out)
+        control = seq["direct_control"]
+        print("\nDirect vs serialized: matching model versions",
+              len(control["checkpoints"]), file=out)
+        print("Extra direct control tool calls", control["extra_tool_calls"], file=out)
         transfers = seq["transport"]["batches"]
         print("\nSerialized training batches", len(transfers), file=out)
         print("Accepted payload bytes", sum(t["bytes"] for t in transfers), file=out)

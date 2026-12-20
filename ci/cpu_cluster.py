@@ -12,6 +12,7 @@ import ray
 import torch
 from torch import nn
 
+from cpu_control import DirectControl
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import compare
@@ -68,7 +69,15 @@ class Policy:
 @ray.remote(num_cpus=1, resources={"learner": 1}, max_restarts=0)
 class Learner(Policy):
     def sequence_train(self):
-        return self.sequence.supervised()
+        self.control = DirectControl(self.sequence)
+        return self.control.train(self.sequence)
+
+    def compare_direct(self, request, response, behavior, observed):
+        authority = self.rollout_id, self.harness_id, self.ticket, self.receipt_hash
+        self.control.step(self.sequence, request, response, behavior, authority, observed)
+
+    def control_report(self):
+        return self.control.report(self.sequence)
 
     def sequence_checkpoint(self):
         return self.sequence.checkpoint()
@@ -339,6 +348,10 @@ def train_sequence(learner, rollout, harness, slot):
         )
         assert result == "updated"
         assert imported_digest == batch_digest
+        # Use the original objects. Never derive the reference from the wire payload.
+        ray.get(learner.compare_direct.remote(
+            batch, response, behavior, (result, counts, successes, error)
+        ))
         transfers.append({
             "task": ticket[0], "attempt": ticket[1], "version": model_version,
             "bytes": length, "sha256": imported_digest,
@@ -356,6 +369,10 @@ def train_sequence(learner, rollout, harness, slot):
         weights = learner.sequence_checkpoint.remote()
         synced = ray.get(rollout.sequence_load.remote(weights))
     final = ray.get(rollout.sequence_eval.remote())
+    control = ray.get(learner.control_report.remote())
+    assert control["held_out"] == final
+    assert control["checkpoints"][0]["direct"] == initial["digest"]
+    assert control["checkpoints"][1]["direct"] == warm["digest"]
     assert final["version"] == STEPS + 1 and final["digest"] == synced
     assert len({row["digest"] for row in (initial, warm, final)}) == 3
     assert final["exact_matches"] >= warm["exact_matches"]
@@ -379,6 +396,7 @@ def train_sequence(learner, rollout, harness, slot):
     return {
         "schema": "cpu-sequence/v1",
         "portfolio": portfolio,
+        "direct_control": control,
         "transport": {"schema": SCHEMA, "batches": transfers},
         "behavior": {
             "schema": "cpu-behavior/v1",
