@@ -117,6 +117,8 @@ class Rollout(Policy):
 
 
 def run():
+    if not __debug__:
+        raise RuntimeError("CPU verification requires assertions")
     ray.init(address="auto")
     learner = Learner.remote()
     rollout = Rollout.remote()
@@ -133,10 +135,12 @@ def run():
         assert warm["accuracy"] > initial["accuracy"]
         for step in range(24):
             batch = rollout.sample.remote()
-            assert ray.get(learner.update.remote(batch)) == "updated"
+            result = ray.get(learner.update.remote(batch))
+            assert result == "updated"
             if step == 0:
                 before = ray.get(learner.checkpoint.remote())
-                assert ray.get(learner.update.remote(batch)) == "stale"
+                replay = ray.get(learner.update.remote(batch))
+                assert replay == "stale"
                 assert ray.get(learner.checkpoint.remote()) == before
             ray.get(rollout.load.remote(learner.checkpoint.remote()))
         final = ray.get(rollout.evaluate.remote())

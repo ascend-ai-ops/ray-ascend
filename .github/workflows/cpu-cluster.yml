@@ -1,4 +1,5 @@
 name: CPU Ray cluster
+run-name: Two-node CPU train, inference and policy gradient
 on:
   workflow_dispatch:
 permissions:
