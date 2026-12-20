@@ -5,7 +5,7 @@ WORKDIR /work
 RUN pip install --no-cache-dir "ray==2.56.0" "numpy==2.2.6" && \
     pip install --no-cache-dir "torch==2.7.1+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
 COPY ray_ascend ray_ascend
-COPY tests/__init__.py tests/test_capabilities.py tests/test_actor_survey.py tests/
+COPY tests/__init__.py tests/test_capabilities.py tests/test_actor_survey.py tests/test_site_plan.py tests/
 COPY ci/cpu_cluster.py ci/cpu_sequence.py ci/test_cpu_sequence.py .
 COPY ci/cpu_harness.py ci/test_cpu_harness.py .
-RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey test_cpu_sequence test_cpu_harness
+RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_harness

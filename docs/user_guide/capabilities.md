@@ -90,3 +90,25 @@ test outcomes go into the Actions artifact.
 
 The final greedy evaluation executes 32 held-out commands. Their results
 are checked outside the training path and never fed back to the optimizer.
+
+## Read-only site capacity planning
+
+The standard-library module `ray_ascend.site_plan` accepts a service goal,
+a time-limited grant and a site inventory. It makes no calls to a scheduler.
+The Ray adapter reads logical capacity and role labels from live node records.
+The scheduler fixture maps independent service names and millicores to the
+same node and capability types. Pass a trusted collection time in milliseconds
+and scope the grant to explicitly allowed node IDs, site and tenant.
+
+The CPU goal requires a learner on one node and a rollout actor with a
+co-located tool actor on another. The tool actor shares the worker CPU.
+A capacity candidate describes totals only. It cannot prove current free
+capacity, device binding, independent failure domains or authorization to run.
+Only explicit domain labels support a separate-domain goal.
+
+The driver compares both adapters before starting the existing, separately
+configured CPU smoke test. Only this disposable test grants visibility to
+all its nodes. The workflow compares projected placement with observed
+actor identities and fails on disagreement. It also checks insufficient
+CPU, expiration, tenant mismatch and missing failure-domain evidence.
+No customer scheduler or physical cluster is contacted.

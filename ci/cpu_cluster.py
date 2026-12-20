@@ -3,8 +3,10 @@
 import hashlib
 import json
 import os
+import time
 from collections import Counter
 from copy import deepcopy
+from dataclasses import replace
 
 import ray
 import torch
@@ -14,6 +16,13 @@ from cpu_harness import VERSION, ToolHarness, verify
 from cpu_sequence import COPIES, STEPS, SequencePolicy, prompts
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
+from ray_ascend.site_plan import (
+    Goal,
+    Grant,
+    plan,
+    ray_inventory,
+    scheduler_inventory,
+)
 
 
 def digest(model):
@@ -274,14 +283,80 @@ def train_sequence(learner, rollout, harness):
     }
 
 
+def inspect_site():
+    # The entire disposable cluster is in scope for the CI tenant only.
+    deadline = time.monotonic() + 30
+    while True:
+        observed = time.time_ns() // 1_000_000
+        live = ray_inventory("ci", observed, ray.nodes())
+        if len(live.nodes) >= 2:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("second node unavailable")
+        time.sleep(0.5)
+    fixture = scheduler_inventory(
+        "ci",
+        observed,
+        [
+            dict(id="a", status="ready", millicores=1000, services=["train"]),
+            dict(id="b", status="ready", millicores=1000, services=["serve", "tools"]),
+        ],
+    )
+    goal = Goal("ci", "synthetic")
+    now = time.time_ns() // 1_000_000
+    checks = {}
+    for snapshot in (live, fixture):
+        scope = frozenset(n.key for n in snapshot.nodes)
+        grant = Grant(goal.site, goal.tenant, scope, observed + 60000)
+        cases = {
+            "normal": (grant, goal, now),
+            "shortfall": (grant, replace(goal, learner_cpu=2), now),
+            "expired": (grant, goal, observed + goal.max_age_ms),
+            "other_tenant": (grant, replace(goal, tenant="other"), now),
+            "redundancy": (grant, replace(goal, separate_domains=True), now),
+        }
+        outcomes = {k: plan(snapshot, *args) for k, args in cases.items()}
+        assert all(not v["execution_authorized"] for v in outcomes.values())
+        assert all(not v["placement"] for k, v in outcomes.items() if k != "normal")
+        checks[snapshot.source] = {
+            "decisions": {k: v["reason"] for k, v in outcomes.items()},
+            "placement": outcomes["normal"]["placement"],
+        }
+
+    decisions = checks["ray"]["decisions"]
+    assert decisions == checks["scheduler-fixture"]["decisions"]
+    assert decisions == {
+        "normal": "capacity_candidate",
+        "shortfall": "missing_bundle",
+        "expired": "expired_or_future",
+        "other_tenant": "unauthorized",
+        "redundancy": "unknown_domain",
+    }
+    return {
+        "schema": "site-capacity/v1",
+        "observed_ms": observed,
+        "checked_ms": now,
+        "max_age_ms": goal.max_age_ms,
+        "execution_authorized": False,
+        "checks": checks,
+        "nodes": [
+            {"node": n.key, "logical_cpu": n.cpu, "roles": sorted(n.capabilities)}
+            for n in live.nodes
+        ],
+    }
+
+
 def run():
     if not __debug__:
         raise RuntimeError("CPU verification requires assertions")
     ray.init(address="auto")
+    capacity = inspect_site()
     learner = Learner.remote()
     rollout = Rollout.remote()
     try:
         workers, original = survey(learner, rollout)
+        placement = capacity["checks"]["ray"]["placement"]
+        assert all(placement[w["role"]] == w["node"] for w in workers)
         initial = ray.get(rollout.evaluate.remote())
         start, end = ray.get(learner.supervised.remote())
         assert end < start
@@ -343,6 +418,9 @@ def run():
             "discarded_rollout_samples": len(orphan[3]),
             "stale_batch_rejected": True,
         }
+        assert all(placement[w["role"]] == w["node"] for w in workers)
+        assert placement["harness"] == report["sequence"]["harness"]["node"]
+        report["site"] = capacity
         print("CPU_REPORT " + json.dumps(report, allow_nan=False), flush=True)
     finally:
         ray.kill(rollout)
