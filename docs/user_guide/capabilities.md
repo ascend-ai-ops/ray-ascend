@@ -175,3 +175,20 @@ The cap is 108 tool calls per arm, separate from the 6,560-call training and
 evaluation budget. Equal tool calls do not imply equal wall time or compute.
 These are repeated synthetic scheduling windows over the same held-out commands.
 They do not constitute independent replication on unseen customer workloads.
+
+## Portable training trajectories
+
+For each training step the rollout actor sends a canonical JSON batch
+(`cpu-trajectory/v1`, at most 128 KiB) to the learner. The batch carries the
+task, attempt, lease, actor IDs, model version and fingerprint, prompts, actions,
+per-token behavior probabilities in log space, and the versioned tool trace.
+Only the driver can bind the timely receipt to the learner. Its digest binds
+the trace to that observation within this trusted cluster, without authenticating
+arbitrary external senders. The learner recomputes rewards and token probabilities
+before the optimizer step. An expired attempt, changed receipt, invalid behavior
+or repeated checkpoint must leave weights and model version unchanged.
+
+The report records identifiers, byte counts and digests for accepted batches.
+It excludes raw trajectories. The held-out evaluation uses the original tool path
+and never enters this training interface. This is a local adapter boundary for
+future AgentRL integration, with no external trainer, service or Ascend device.

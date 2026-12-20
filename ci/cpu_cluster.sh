@@ -51,6 +51,9 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             row = seq[stage]
             matched = f"{row['exact_matches']}/{seq['held_out']}"
             print(f"|{stage}|{matched}|{row['expected_reward']:.4f}|", file=out)
+        transfers = seq["transport"]["batches"]
+        print("\nSerialized training batches", len(transfers), file=out)
+        print("Accepted payload bytes", sum(t["bytes"] for t in transfers), file=out)
         tools = seq["harness"]
         print("\nVerified tool calls", sum(tools["train_calls"].values()), file=out)
         print("Held-out successes", tools["held_successes"], file=out)

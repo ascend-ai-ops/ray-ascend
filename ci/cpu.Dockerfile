@@ -11,4 +11,5 @@ COPY ci/cpu_harness.py ci/test_cpu_harness.py .
 COPY ci/cpu_lease.py ci/test_cpu_lease.py .
 COPY ci/cpu_shadow.py ci/test_cpu_shadow.py .
 COPY ci/cpu_portfolio.py ci/test_cpu_portfolio.py .
-RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_harness test_cpu_lease test_cpu_shadow test_cpu_portfolio
+COPY ci/cpu_trajectory.py ci/test_cpu_trajectory.py .
+RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_harness test_cpu_lease test_cpu_shadow test_cpu_portfolio test_cpu_trajectory

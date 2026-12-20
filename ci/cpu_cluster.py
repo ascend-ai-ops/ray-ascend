@@ -17,6 +17,7 @@ from cpu_lease import ToolSlot
 from cpu_portfolio import compare
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
+from cpu_trajectory import SCHEMA, consume, pack, receipt_digest
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
 from ray_ascend.site_plan import (
@@ -75,17 +76,18 @@ class Learner(Policy):
     def bind_harness(self, harness_id):
         self.harness_id = harness_id
 
-    def bind_ticket(self, ticket):
+    def bind_ticket(self, ticket, receipt_hash):
         self.ticket = ticket
+        self.receipt_hash = receipt_hash
 
-    def sequence_update(self, request, response, behavior):
-        producer, data = request
-        executor, trace, ticket = response
-        if ticket != self.ticket:
-            return "wrong_attempt"
-        if producer != self.rollout_id or executor != self.harness_id:
-            return "retired"
-        return self.sequence.update(data, trace, behavior)
+    def sequence_update(self, packet):
+        result = consume(
+            self.sequence, packet, self.rollout_id, self.harness_id,
+            self.ticket, self.receipt_hash,
+        )
+        if isinstance(result, tuple) and result[0] == "updated":
+            return (*result, hashlib.sha256(packet).hexdigest())
+        return result
 
     def supervised(self):
         # Warm start on a proxy for the eventual reward, using only feature 1.
@@ -138,6 +140,13 @@ class Rollout(Policy):
     def sequence_sample(self):
         batch, behavior = self.sequence.sample()
         return (self.identity(), batch), behavior
+
+    @ray.method(num_returns=2)
+    def export_trajectory(self, request, response, behavior):
+        if request[0] != self.identity():
+            raise ValueError("foreign rollout")
+        payload = pack(request, response, behavior)
+        return payload, (len(payload), request[1][0], hashlib.sha256(payload).hexdigest())
 
     def held_commands(self):
         batch, _ = self.sequence.sample(held_out=True)
@@ -288,45 +297,59 @@ def train_sequence(learner, rollout, harness, slot):
     calls = Counter()
     rewarded = 0
     errors = []
+    transfers = []
     for step in range(STEPS):
         batch, behavior = rollout.sequence_sample.remote()
         response, late, ticket = leased_call(
             slot, harness, f"train-{step}", batch, inject_timeout=step == 0
         )
-        ray.get(learner.bind_ticket.remote(ticket))
+        expected_receipt = receipt_digest(ray.get(response))
+        ray.get(learner.bind_ticket.remote(ticket, expected_receipt))
+
+        def export(receipt, probabilities):
+            return rollout.export_trajectory.remote(batch, receipt, probabilities)
+
+        packet, metadata = export(response, behavior)
+        length, model_version, batch_digest = ray.get(metadata)
+        assert model_version == step + 1
         if step == 0:
             assert late is not None and ticket[1] == 2
             before = ray.get(learner.sequence_checkpoint.remote())[:2]
             verdict = ray.get(
-                learner.sequence_update.remote(batch, late, behavior)
+                learner.sequence_update.remote(export(late, behavior)[0])
             )
             assert verdict == "wrong_attempt"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
             forged = deepcopy(ray.get(response))
             forged[1][3][0][3] += 1
             invalid = ray.get(
-                learner.sequence_update.remote(batch, forged, behavior)
+                learner.sequence_update.remote(export(forged, behavior)[0])
             )
             assert invalid == "invalid"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
             bad_logp = deepcopy(ray.get(behavior))
             bad_logp["token_logp"][0][0] -= 0.25
             rejected = ray.get(
-                learner.sequence_update.remote(batch, response, bad_logp)
+                learner.sequence_update.remote(export(response, bad_logp)[0])
             )
             assert rejected == "invalid_behavior"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
-        result, counts, successes, error = ray.get(
-            learner.sequence_update.remote(batch, response, behavior)
+        result, counts, successes, error, imported_digest = ray.get(
+            learner.sequence_update.remote(packet)
         )
         assert result == "updated"
+        assert imported_digest == batch_digest
+        transfers.append({
+            "task": ticket[0], "attempt": ticket[1], "version": model_version,
+            "bytes": length, "sha256": imported_digest,
+        })
         errors.append(error)
         calls.update(counts)
         rewarded += successes
         if step == 0:
             before = ray.get(learner.sequence_checkpoint.remote())[:2]
             replay = ray.get(
-                learner.sequence_update.remote(batch, response, behavior)
+                learner.sequence_update.remote(packet)
             )
             assert replay == "stale"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
@@ -356,6 +379,7 @@ def train_sequence(learner, rollout, harness, slot):
     return {
         "schema": "cpu-sequence/v1",
         "portfolio": portfolio,
+        "transport": {"schema": SCHEMA, "batches": transfers},
         "behavior": {
             "schema": "cpu-behavior/v1",
             "updated_batches": len(errors),
