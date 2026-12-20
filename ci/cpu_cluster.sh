@@ -69,4 +69,11 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             keys = ("calls", "expired", "retried", "success", "protected")
             print("|" + name + "|" + "|".join(str(total[k]) for k in keys) + "|", file=out)
         print("\nShadow recommendation", trial["recommendation"], file=out)
+        priority = seq["priority"]
+        print("\nHeld-out synthetic tables, separate priority trial\n", file=out)
+        print("|Policy|Calls|Expired|Retries|Succeeded|Protected|", file=out)
+        print("|---|---:|---:|---:|---:|---:|", file=out)
+        for name, total in priority["totals"].items():
+            print("|" + name + "|" + "|".join(str(total[k]) for k in keys) + "|", file=out)
+        print("\nPriority recommendation", priority["recommendation"], file=out)
 PY

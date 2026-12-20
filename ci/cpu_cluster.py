@@ -15,7 +15,7 @@ from torch import nn
 from cpu_control import DirectControl
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
-from cpu_portfolio import compare
+from cpu_portfolio import compare, evaluate_priority
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
 from cpu_trajectory import SCHEMA, consume, pack, receipt_digest
@@ -391,11 +391,13 @@ def train_sequence(learner, rollout, harness, slot):
         return status, receipt
 
     portfolio = compare((producer, held), executor, invoke, time.monotonic_ns)
+    priority = evaluate_priority((producer, held), executor, invoke, time.monotonic_ns)
     assert ray.get(learner.sequence_checkpoint.remote())[:2] == held[:2]
     assert sum(calls.values()) == STEPS * COPIES * len(prompts(False))
     return {
         "schema": "cpu-sequence/v1",
         "portfolio": portfolio,
+        "priority": priority,
         "direct_control": control,
         "transport": {"schema": SCHEMA, "batches": transfers},
         "behavior": {

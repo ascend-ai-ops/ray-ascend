@@ -23,7 +23,14 @@ def _check(prompt, command):
         raise ValueError("invalid command")
 
 
-def execute(batch):
+def table_version(dataset):
+    if type(dataset) is not int or not 0 <= dataset <= 8:
+        raise ValueError("unknown synthetic table")
+    return VERSION if dataset == 0 else f"{VERSION}/holdout-{dataset}"
+
+
+def execute(batch, dataset=0):
+    harness = table_version(dataset)
     version, digest, rows, commands = batch
     if not 0 < len(rows) == len(commands) <= 384:
         raise ValueError("invalid batch size")
@@ -31,17 +38,17 @@ def execute(batch):
     for slot, (row, command) in enumerate(zip(rows, commands)):
         _check(row, command)
         operation, column = command
-        start = 100 * (row[2] - 8) + 10 * column + 1
-        result = TOOLS[operation]([start, start + 2, start + 6])
+        start = dataset * 1000 + 100 * (row[2] - 8) + 10 * column + 1
+        result = TOOLS[operation]([start, start + 2, start + 6 + dataset])
         events.append([slot, operation, column, result])
-    return VERSION, version, digest, events
+    return harness, version, digest, events
 
 
-def verify(batch, trace, expected_rows):
+def verify(batch, trace, expected_rows, dataset=0):
     """Recompute every tool result before deriving rewards from the trace."""
     version, digest, rows, commands = batch
     harness, revision, checkpoint, events = trace
-    if harness != VERSION or revision != version or checkpoint != digest:
+    if harness != table_version(dataset) or revision != version or checkpoint != digest:
         raise ValueError("unrelated trajectory")
     if not (
         rows == expected_rows
@@ -53,8 +60,8 @@ def verify(batch, trace, expected_rows):
         _check(row, command)
         op, column = command
         # Independent closed-form oracle for the three values in each column.
-        base = (row[2] - 8) * 100 + column * 10
-        result = (3 * base + 11, base + 1, base + 7, 6)[op]
+        base = dataset * 1000 + (row[2] - 8) * 100 + column * 10
+        result = (3 * base + 11 + dataset, base + 1, base + 7 + dataset, 6 + dataset)[op]
         if (
             type(event) is not list
             or any(type(field) is not int for field in event)
@@ -79,10 +86,16 @@ class ToolHarness:
         return ctx.get_actor_id(), ctx.get_node_id()
 
     def invoke(self, request, ticket, delay=False):
-        producer, batch = request
+        if len(request) == 3:
+            producer, batch, dataset = request
+            if not ticket[0].startswith(f"holdout-{dataset}/") or not dataset:
+                raise ValueError("table outside scheduling trial")
+        else:
+            producer, batch = request
+            dataset = 0
         if producer != self.producer:
             raise ValueError("unexpected rollout actor")
-        trace = execute(batch)
+        trace = execute(batch, dataset)
         if delay:
             time.sleep(0.1)  # Simulate a late response after a completed tool call.
         return self.identity()[0], trace, ticket

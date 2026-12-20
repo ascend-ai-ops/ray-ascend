@@ -25,21 +25,31 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
-def run_window(policy, window, shared, executor, invoke, clock):
+def run_window(policy, window, shared, executor, invoke, clock, *, case=None):
     """Run until queue exhaustion or nine batches, including failed attempts."""
-    if policy not in POLICIES:
+    if policy not in (POLICIES if case is None else SCHEDULES):
         raise ValueError("unregistered schedule")
     producer, (version, checkpoint, rows, tokens) = shared
-    queue = deque((n, 1) for n in range(GROUPS))
+    protected = (PROTECTED,) if case is None else case["protected"]
+    faults = FAULTS[window] if case is None else case["faults"]
+    dataset = 0 if case is None else case["dataset"]
+    groups = range(GROUPS)
+    if policy == "protected_first":
+        groups = sorted(groups, key=lambda n: n not in protected)
+    queue = deque((n, 1) for n in groups)
     slot = ToolSlot(executor, clock)
     events = []
     while queue and len(events) < MAX_BATCHES:
         group, attempt = queue.popleft()
         cut = slice(group * GROUP_SIZE, (group + 1) * GROUP_SIZE)
         batch = (version, checkpoint, rows[cut], tokens[cut])
-        delayed = (group, attempt) in FAULTS[window]
+        delayed = (group, attempt) in faults
         task = f"{policy}/{window}/{group}"
-        status, receipt = invoke(slot, task, (producer, batch), delayed)
+        request = (producer, batch)
+        if dataset:
+            task = f"holdout-{dataset}/{task}"
+            request = (producer, batch, dataset)
+        status, receipt = invoke(slot, task, request, delayed)
         actor, trace, ticket = receipt
         if actor != executor or ticket[:2] != (task, attempt) or slot.active:
             raise ValueError("unconfirmed executor or attempt")
@@ -54,7 +64,7 @@ def run_window(policy, window, shared, executor, invoke, clock):
             or status != ("expired" if delayed else "returned")
         ):
             raise ValueError("unexpected execution or timeout")
-        rewards, _ = verify(batch, trace, rows[cut])
+        rewards, _ = verify(batch, trace, rows[cut], dataset)
         success = sum(rewards) if status == "returned" else 0
         events.append(
             dict(
@@ -68,7 +78,10 @@ def run_window(policy, window, shared, executor, invoke, clock):
             )
         )
         if status == "expired" and attempt == 1:
-            enqueue = queue.appendleft if policy == "retry_first" else queue.append
+            immediate = policy == "retry_first" or (
+                policy == "protected_first" and group in protected
+            )
+            enqueue = queue.appendleft if immediate else queue.append
             enqueue((group, 2))
     completed = sum(e["success"] for e in events)
     return {
@@ -79,7 +92,7 @@ def run_window(policy, window, shared, executor, invoke, clock):
         "unattempted": sum(a == 1 for _, a in queue) * GROUP_SIZE,
         "success": completed,
         "unmet": GROUP_SIZE * GROUPS - completed,
-        "protected": sum(e["success"] for e in events if e["group"] == PROTECTED),
+        "protected": sum(e["success"] for e in events if e["group"] in protected),
     }
 
 
@@ -145,4 +158,81 @@ def compare(shared, executor, invoke, clock):
         "recommendation": "reject" if regression or delta < 0 else "retest",
         "strategy_score": None,
         "auto_promote": False,
+    }
+
+# Evaluation-only tables have disjoint operands, with the same model vocabulary.
+SCHEDULES = ("retry_first", "protected_first")
+SEED = "priority-20261220-v1"
+
+
+def scenario(dataset):
+    def ranked(label, count):
+        return sorted(range(count), key=lambda i: digest([SEED, dataset, label, i]))
+
+    a, b = ranked("faults", GROUPS)[:2]
+    return {
+        "dataset": dataset,
+        "protected": ranked("priority", GROUPS)[:2],
+        "faults": [(a, 1), (b, 1), (a, 2)],
+        "order": ranked("arrivals", GROUP_SIZE * GROUPS),
+    }
+
+
+def evaluate_priority(shared, executor, invoke, clock):
+    """Freeze all eight cases before scheduling. The queue sees no future faults."""
+    producer, (version, checkpoint, rows, tokens) = shared
+    if len(rows) != GROUP_SIZE * GROUPS or len(tokens) != len(rows):
+        raise ValueError("incomplete priority workload")
+    if len({tuple(r) for r in rows}) != len(rows):
+        raise ValueError("duplicate priority prompts")
+    cases = [scenario(dataset) for dataset in range(1, 9)]
+    manifest = {
+        "schema": "cpu-priority/v1", "seed": SEED, "cases": cases,
+        "producer": producer, "executor": executor, "version": version,
+        "checkpoint": checkpoint, "harness": VERSION, "workload": digest(shared),
+        "policies": SCHEDULES, "batch_size": GROUP_SIZE, "retry_limit": 1,
+        "timeout_ms": 10000, "fault_timeout_ms": 10,
+        "call_limit_per_window": MAX_BATCHES * GROUP_SIZE,
+        "stop": "queue_empty_or_batch_limit",
+        "guard": "each_protected_group_and_each_window_total",
+    }
+    frozen = digest(manifest)
+    metrics = ("calls", "expired", "retried", "unattempted", "success", "unmet", "protected")
+    totals = {name: dict.fromkeys(metrics, 0) for name in SCHEDULES}
+    windows = []
+    regressions = []
+    for case in cases:
+        dataset = case["dataset"]
+        indices = case["order"]
+        work = producer, (version, checkpoint, [rows[i] for i in indices],
+                          [tokens[i] for i in indices])
+        order = SCHEDULES if dataset % 2 else reversed(SCHEDULES)
+        runs = {}
+        for policy in order:
+            runs[policy] = run_window(policy, "eval", work, executor, invoke, clock, case=case)
+            if digest(shared) != manifest["workload"] or digest(manifest) != frozen:
+                raise ValueError("priority workload changed")
+            for key in metrics:
+                totals[policy][key] += runs[policy][key]
+        old, new = (runs[p] for p in SCHEDULES)
+        if old["calls"] != new["calls"]:
+            raise ValueError("unequal priority costs")
+
+        def completed(run, group):
+            return sum(e["success"] for e in run["events"] if e["group"] == group)
+
+        if new["success"] < old["success"] or any(
+            completed(new, g) < completed(old, g) for g in case["protected"]
+        ):
+            regressions.append(dataset)
+        windows.append({
+            name: [[e["group"], e["attempt"], e["success"], e["elapsed_ns"],
+                    e["wait_expired"]] for e in run["events"]]
+            for name, run in runs.items()
+        })
+    return {
+        "manifest": manifest, "manifest_digest": frozen, "windows": windows,
+        "totals": totals, "regressions": regressions,
+        "recommendation": "reject" if regressions else "retest",
+        "strategy_score": None, "auto_promote": False,
     }

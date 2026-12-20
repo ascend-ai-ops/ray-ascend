@@ -87,4 +87,10 @@ def review(seq):
         costs["all_sequence_calls"] = observed + costs["comparison_calls"]
         costs["shadow_recommendation"] = comparison["recommendation"]
         costs["missing"] = "independent_replication_on_unseen_workloads"
+        if "priority" in seq:
+            priority = seq["priority"]
+            costs["priority_calls"] = sum(arm["calls"] for arm in priority["totals"].values())
+            costs["all_sequence_calls"] += costs["priority_calls"]
+            costs["priority_recommendation"] = priority["recommendation"]
+            costs["missing"] = "independent_service_workload_and_review"
     return report

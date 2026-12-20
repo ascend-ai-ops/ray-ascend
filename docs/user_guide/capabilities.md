@@ -208,3 +208,23 @@ observations, incurs zero additional tool calls and earns no strategy credit.
 It checks transport equivalence in one process. It cannot explain differences
 between hosted machines or establish independent generalization. The report
 includes the local CPU capability class and thread count for later comparison.
+
+## Priority scheduling on reserved synthetic tables
+
+Keep the earlier fresh-first counterexample. Separately compare immediate retries
+with a queue that serves protected groups first, retries protected groups
+immediately and defers other retries. Neither scheduler sees the fault plan.
+Before either arm runs, freeze eight datasets, command permutations, protected
+groups and faults using separate deterministic rankings. Each dataset shifts
+table values by 1,000 times its ID and changes the last operand and span.
+Table-specific receipts cannot be used for training or other datasets.
+
+Each arm receives eight groups of four per dataset. Stop on queue exhaustion
+or nine attempts, with at most one retry per group. Alternate execution order.
+Charge timeouts and retries, and reject any loss in a protected group or in
+total correct work in any dataset. Each compact event records group, attempt,
+correct commands, elapsed nanoseconds and whether the wait expired.
+
+Only the scheduler and tool workloads are new. The model emits the same 32
+held-out commands. No inference generalization claim, customer evidence,
+automatic promotion or strategy score follows from this synthetic exercise.

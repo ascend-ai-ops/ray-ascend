@@ -1,7 +1,8 @@
 import unittest
+from unittest.mock import patch
 
-from cpu_harness import execute
-from cpu_portfolio import compare, digest
+from cpu_harness import execute, verify
+from cpu_portfolio import compare, digest, evaluate_priority, run_window
 
 
 def workload():
@@ -12,7 +13,7 @@ def workload():
 
 def invoke(slot, task, request, delayed):
     ticket = slot.issue(task, 10 if delayed else 10000)
-    trace = execute(request[1])
+    trace = execute(request[1], *request[2:])
     status = slot.finish(ticket, "h", len(trace[3]), wait_expired=delayed)
     return status, ("h", trace, ticket)
 
@@ -57,3 +58,48 @@ class PortfolioTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "unconfirmed"):
             compare(workload(), "h", wrong, lambda: 0)
+
+    def test_new_tables_isolated(self):
+        _, batch = workload()
+        trace = execute(batch, 4)
+        self.assertEqual(sum(verify(batch, trace, batch[2], 4)[0]), 32)
+        for table in (0, 3, 9, True):
+            with self.assertRaises(ValueError):
+                verify(batch, trace, batch[2], table)
+        with self.assertRaises(ValueError):
+            execute(batch, 9)
+
+    def test_protected_schedule(self):
+        result = evaluate_priority(workload(), "h", invoke, lambda: 0)
+        self.assertEqual(digest(result["manifest"]), result["manifest_digest"])
+        self.assertEqual(len(result["windows"]), 8)
+        for case, window in zip(result["manifest"]["cases"], result["windows"]):
+            for events in window.values():
+                self.assertEqual(len(events), 9)
+                self.assertEqual(len({tuple(row[:2]) for row in events}), 9)
+            first = [event[0] for event in window["protected_first"] if event[1] == 1]
+            self.assertEqual(first[:2], sorted(case["protected"]))
+        self.assertEqual(result["totals"]["protected_first"]["calls"], 288)
+        self.assertIsNone(result["strategy_score"])
+        self.assertFalse(result["auto_promote"])
+
+    def test_wrong_table_rejected(self):
+        def crossed(slot, task, request, delayed):
+            return invoke(slot, task, request[:2], delayed)
+
+        with self.assertRaisesRegex(ValueError, "unrelated"):
+            evaluate_priority(workload(), "h", crossed, lambda: 0)
+
+    def test_one_protected_loss_vetoes_aggregate(self):
+        def lost(policy, *args, **kwargs):
+            run = run_window(policy, *args, **kwargs)
+            if policy == "protected_first":
+                for event in run["events"]:
+                    if event["group"] in kwargs["case"]["protected"]:
+                        event["success"] = 0
+            return run
+
+        with patch("cpu_portfolio.run_window", lost):
+            trial = evaluate_priority(workload(), "h", invoke, lambda: 0)
+        self.assertEqual(trial["recommendation"], "reject")
+        self.assertTrue(trial["regressions"])
