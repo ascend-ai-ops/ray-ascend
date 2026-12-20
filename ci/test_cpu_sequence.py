@@ -4,6 +4,7 @@ import unittest
 
 import torch
 
+from cpu_harness import execute
 from cpu_sequence import Decoder, SequencePolicy, fingerprint, prompts, target
 
 
@@ -34,9 +35,10 @@ class SequenceTests(unittest.TestCase):
         self.assertEqual(policy.version, version)
         self.assertEqual(fingerprint(policy.model), digest)
 
-    def test_forged_reward(self):
+    def test_forged_observation(self):
         policy = SequencePolicy()
-        version, digest, actions, rewards = policy.sample()
-        rewards[0] = 1 - rewards[0]
-        self.assertEqual(policy.update((version, digest, actions, rewards)), "invalid")
-        self.assertEqual(fingerprint(policy.model), digest)
+        batch = policy.sample()
+        trace = execute(batch)
+        trace[3][0][3] += 1
+        self.assertEqual(policy.update(batch, trace), "invalid")
+        self.assertEqual(fingerprint(policy.model), batch[1])

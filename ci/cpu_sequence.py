@@ -6,6 +6,8 @@ from itertools import product
 import torch
 from torch import nn
 
+from cpu_harness import verify
+
 STEPS = 16
 COPIES = 4
 
@@ -27,7 +29,7 @@ def target(rows):
 
 
 def score(rows, actions):
-    # Reward only complete commands. No tool is actually executed.
+    # Greedy command accuracy, tracked separately from tool execution.
     return (target(rows) == actions).all(dim=1).float()
 
 
@@ -117,30 +119,23 @@ class SequencePolicy:
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=0.002)
         return losses[0], losses[-1]
 
-    def sample(self):
-        rows = prompts(False).repeat(COPIES, 1)
+    def sample(self, held_out=False):
+        rows = prompts(True) if held_out else prompts(False).repeat(COPIES, 1)
         torch.manual_seed(90000 + self.version)
-        actions = self.model.generate(rows)
-        return (
-            self.version,
-            fingerprint(self.model),
-            actions.tolist(),
-            score(rows, actions).tolist(),
-        )
+        actions = self.model.generate(rows, greedy=held_out)
+        return self.version, fingerprint(self.model), rows.tolist(), actions.tolist()
 
-    def update(self, batch):
-        version, digest, tokens, rewards = batch
+    def update(self, batch, trace):
+        version, digest, _, tokens = batch
         if version != self.version or digest != fingerprint(self.model):
             return "stale"
         rows = prompts(False).repeat(COPIES, 1)
+        try:
+            rewards, counts = verify(batch, trace, rows.tolist())
+        except (TypeError, ValueError):
+            return "invalid"
         actions = torch.tensor(tokens)
-        if actions.shape != (len(rows), 2) or actions.dtype != torch.long:
-            return "invalid"
-        if not ((actions >= 0) & (actions < 4)).all():
-            return "invalid"
-        reward = score(rows, actions)
-        if not torch.equal(reward, torch.tensor(rewards)):
-            return "invalid"
+        reward = torch.tensor(rewards, dtype=torch.float32)
         log_prob = self.model.log_probs(rows, actions).sum(1)
         loss = -((reward - 0.5) * log_prob).mean()
         self.optimizer.zero_grad()
@@ -148,7 +143,7 @@ class SequencePolicy:
         nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, error_if_nonfinite=True)
         self.optimizer.step()
         self.version += 1
-        return "updated"
+        return "updated", counts, sum(rewards)
 
     @torch.no_grad()
     def evaluate(self):

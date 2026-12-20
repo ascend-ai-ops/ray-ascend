@@ -26,7 +26,7 @@ common=(--num-cpus=1 --object-store-memory=134217728 --disable-usage-stats)
 docker exec "$head" ray start --head --port=6379 --node-ip-address="$leader_ip" \
   --include-dashboard=false --resources='{"learner":1}' "${common[@]}"
 docker exec "$worker" ray start --address="$leader_ip:6379" \
-  --node-ip-address="$(ip_of "$worker")" --resources='{"rollout":1}' "${common[@]}"
+  --node-ip-address="$(ip_of "$worker")" --resources='{"rollout":1,"harness":1}' "${common[@]}"
 docker exec "$head" python -u cpu_cluster.py | tee cpu-run.log
 python3 - <<'PY'
 import json
@@ -51,4 +51,7 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             row = seq[stage]
             matched = f"{row['exact_matches']}/{seq['held_out']}"
             print(f"|{stage}|{matched}|{row['expected_reward']:.4f}|", file=out)
+        tools = seq["harness"]
+        print("\nVerified tool calls", sum(tools["train_calls"].values()), file=out)
+        print("Held-out successes", tools["held_successes"], file=out)
 PY

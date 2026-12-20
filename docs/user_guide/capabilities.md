@@ -57,12 +57,13 @@ After the bandit checks, the learner and replacement rollout actor run a
 separate decoder from scratch. The prompt encodes a tool, destination,
 context and delimiter. The decoder emits two tokens autoregressively.
 Only a fully correct tool and destination pair earns a reward. The test
-does not call real tools or download model weights.
+uses local arithmetic tools on synthetic tables, with no external calls or
+downloaded model weights.
 
 The workflow trains on 96 combinations with label-smoothed supervision
 and then 16 on-policy REINFORCE updates. Each update uses four independent
-samples per training prompt. Both workers compute rewards, and the learner
-rejects a stale batch before applying gradients. Versioned checkpoints
+samples per training prompt. The learner verifies each
+result independently before deriving rewards and rejects stale batches. Versioned checkpoints
 transfer over Ray. No checkpoint leaves the containers.
 
 The report keeps 32 disjoint prompt combinations for evaluation. It
@@ -70,3 +71,22 @@ records greedy exact matches and the joint probability of the correct
 sequence averaged across these prompts. This probability is the expected
 binary reward under sampling. The task measures structured copying and
 the training pipeline, with no claim of natural language understanding.
+
+## Tool execution and trajectory validation
+
+The rollout actor sends two generated tokens per command. A separate
+Harness actor on the rollout node executes sum, minimum, maximum or span
+against the selected column of a synthetic table. The two actors share
+a container. This process boundary does not provide tenant isolation.
+Ray actor IDs identify the participants in a trusted test cluster.
+
+The learner receives the original commands and the execution records
+through separate Ray references. It checks the actor IDs, model revision,
+checkpoint digest, Harness version, prompt order, command and slot.
+A closed-form oracle checks the returned value for every executed command.
+A valid but incorrect tool choice earns zero. A mismatched result rejects
+the whole batch without changing the policy. Only aggregate counts and
+test outcomes go into the Actions artifact.
+
+The final greedy evaluation executes 32 held-out commands. Their results
+are checked outside the training path and never fed back to the optimizer.
