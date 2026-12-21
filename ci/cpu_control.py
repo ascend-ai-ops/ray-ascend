@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+from io import BytesIO
 
 import torch
 
@@ -116,3 +117,53 @@ class DirectControl:
             "cpu_threads": torch.get_num_threads(),
             "cpu_capability": torch.backends.cpu.get_cpu_capability(),
         }
+
+
+def freeze_training(wire, control, updates):
+    """Driver-held CPU checkpoint. Do not persist live execution credentials."""
+    state = updates.snapshot(wire)
+    if state != updates.state or state != updates.snapshot(control.direct):
+        raise ValueError("unpaired training state")
+    if len(control.records) != wire.version + 1 or updates.binding is None:
+        raise ValueError("unconfirmed training step")
+    authority, packet = updates.binding
+    status, counts, successes, error, key = updates.result
+    payload = dict(version=wire.version, records=control.records, packet=packet,
+                   authority=receipt_digest(authority),
+                   result=(status, dict(counts), successes, error, key))
+    for name, policy in (("wire", wire), ("direct", control.direct)):
+        payload[name] = (policy.model.state_dict(), policy.optimizer.state_dict())
+    buffer = BytesIO()
+    torch.save(payload, buffer)
+    return buffer.getvalue()
+
+
+def restore_training(blob, expected_hash, authority, expected):
+    """Build fresh objects and verify them before installing any state."""
+    if type(blob) is not bytes or not 0 < len(blob) <= 8_000_000:
+        raise ValueError("checkpoint size")
+    if hashlib.sha256(blob).hexdigest() != expected_hash:
+        raise ValueError("checkpoint digest")
+    data = torch.load(BytesIO(blob), weights_only=True, map_location="cpu")
+    result, state = expected
+    version, weights, adam = state
+    if (data["version"] != version or data["packet"] != result[-1]
+            or data["result"] != result or data["authority"] != receipt_digest(authority)
+            or len(data["records"]) != version + 1 or not 2 <= version <= STEPS
+            or data["records"][-1] != dict(version=version, wire=weights, direct=weights, adam=adam)):
+        raise ValueError("checkpoint context")
+    wire = SequencePolicy()
+    control = DirectControl(wire)
+    for name, policy in (("wire", wire), ("direct", control.direct)):
+        model, optimizer = data[name]
+        policy.model.load_state_dict(model, strict=True)
+        policy.optimizer = torch.optim.Adam(policy.model.parameters(), lr=0.002)
+        policy.optimizer.load_state_dict(optimizer)
+        policy.version = version
+        if UpdateReceipt.snapshot(policy) != state:
+            raise ValueError("checkpoint state")
+    control.records = data["records"]
+    updates = UpdateReceipt()
+    updates.binding = authority, data["packet"]
+    updates.result, updates.state = data["result"], state
+    return wire, control, updates

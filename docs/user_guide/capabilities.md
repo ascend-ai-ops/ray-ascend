@@ -321,3 +321,20 @@ Compare both digests with the independent direct path before accepting the run.
 This single-entry cache is valid only while the same learner and binding are
 current. This test covers acknowledgement loss, not learner or host failure.
 No extra samples, tools or optimizer steps are budgeted for recovery.
+
+### Planned boundary for a learner failure
+
+After the eighth update (version 9), the driver keeps a CPU checkpoint in
+memory and terminates the learner before synchronizing the sampler. A new
+Ray learner on the same logical node restores model weights and Adam moments
+for both training paths and the last receipt. The driver checks the saved
+bytes, original authorization binding and the acknowledged state. A duplicate
+of batch 8 must be stale on the replacement, with no change to the recovered
+receipt. Verify the actor identity for all 16 batches. Only batches 9 through
+16 are applied by the successor. The driver retains no checkpoint in the
+uploaded report. The earlier bandit survey identifies the original learner.
+
+Local tests compare all subsequent steps against uninterrupted training. The
+Ray trial compares the two restored paths. This tests a controlled process
+loss after confirmation, with a surviving driver and sampler. No unconfirmed
+update, durable storage or physical node failure is covered.

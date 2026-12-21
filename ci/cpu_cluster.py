@@ -12,7 +12,7 @@ import ray
 import torch
 from torch import nn
 
-from cpu_control import DirectControl, UpdateReceipt
+from cpu_control import DirectControl, UpdateReceipt, freeze_training, restore_training
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import compare, evaluate_priority
@@ -77,6 +77,19 @@ class Learner(Policy):
     def compare_direct(self, request, response, behavior, observed):
         authority = self.rollout_id, self.harness_id, self.ticket, self.receipt_hash
         self.control.step(self.sequence, request, response, behavior, authority, observed)
+        return self.identity()
+
+    def freeze(self):
+        return freeze_training(self.sequence, self.control, self.updates)
+
+    def resume(self, blob, checksum, authority, expected):
+        if self.sequence.version or hasattr(self, "control"):
+            raise ValueError("resume requires a fresh learner")
+        self.sequence, self.control, self.updates = restore_training(
+            blob, checksum, authority, expected,
+        )
+        self.rollout_id, self.harness_id, self.ticket, self.receipt_hash = authority
+        return self.identity(), ray.get_runtime_context().get_node_id()
 
     def control_report(self):
         return self.control.report(self.sequence)
@@ -235,7 +248,8 @@ def survey(learner, rollout, retired=None):
     return workers, summary
 
 
-def verify_sequence(learner, rollout, workers):
+def verify_sequence(learners, rollout, workers):
+    learner = learners[-1]
     actor = ray.remote(num_cpus=0, resources={"harness": 1}, max_restarts=0)(
         ToolHarness
     )
@@ -246,7 +260,9 @@ def verify_sequence(learner, rollout, workers):
         assert node == workers[1]["node"]
         ray.get(learner.bind_harness.remote(identity))
         slot = ToolSlot(identity)
-        result = train_sequence(learner, rollout, harness, slot)
+        result = train_sequence(learners, rollout, harness, slot)
+        learner = learners[-1]
+        assert result['resume']['node'] == workers[0]['node']
         assert slot.active is None
         assert ray.available_resources().get("harness", 0) == 0
         returned = [e for e in slot.events if e["status"] == "returned"]
@@ -334,7 +350,32 @@ def reconcile_update(learner, packet, packet_hash, ticket, receipt_hash, version
     return result, audit
 
 
-def train_sequence(learner, rollout, harness, slot):
+def replace_learner(learners, packet, authority, outcome, ack):
+    """Fault injection at a confirmed batch boundary with a surviving driver."""
+    old = learners[-1]
+    previous = ray.get(old.identity.remote())
+    blob = ray.get(old.freeze.remote(), timeout=15)
+    checksum = hashlib.sha256(blob).hexdigest()
+    expected = outcome, (ack["version"], ack["weights"], ack["adam"])
+    ray.kill(old, no_restart=True)
+    new = Learner.remote()
+    learners.append(new)
+    current, node = ray.get(new.resume.remote(blob, checksum, authority, expected), timeout=60)
+    if current == previous:
+        raise RuntimeError("old learner still active")
+    duplicate = ray.get(new.sequence_update.remote(packet), timeout=10)
+    retrieved = ray.get(new.update_receipt.remote(ack["packet"], *authority[2:]), timeout=10)
+    if duplicate != "stale" or retrieved != expected:
+        raise RuntimeError("restored learner did not preserve the committed update")
+    return dict(schema="cpu-learner-resume/v1", previous=previous, current=current,
+                node=node, version=ack["version"], weights=ack["weights"], adam=ack["adam"],
+                packet=ack["packet"], duplicate=duplicate, receipt_matched=True)
+
+
+def train_sequence(learners, rollout, harness, slot):
+    learner = learners[-1]
+    owners = []
+    resume = None
     initial = ray.get(rollout.sequence_eval.remote())
     start, end = ray.get(learner.sequence_train.remote())
     assert end < start
@@ -394,9 +435,14 @@ def train_sequence(learner, rollout, harness, slot):
         assert result == "updated"
         assert imported_digest == batch_digest
         # Use the original objects. Never derive the reference from the wire payload.
-        ray.get(learner.compare_direct.remote(
+        owner = ray.get(learner.compare_direct.remote(
             batch, response, behavior, (result, counts, successes, error)
         ))
+        owners.append(owner)
+        if step == 7:
+            authority = ray.get(batch)[0], slot.executor, ticket, expected_receipt
+            resume = replace_learner(learners, packet, authority, outcome, receipts[-1])
+            learner = learners[-1]
         transfers.append({
             "task": ticket[0], "attempt": ticket[1], "version": model_version,
             "bytes": length, "sha256": imported_digest,
@@ -414,6 +460,8 @@ def train_sequence(learner, rollout, harness, slot):
         weights = learner.sequence_checkpoint.remote()
         synced = ray.get(rollout.sequence_load.remote(weights))
     final = ray.get(rollout.sequence_eval.remote())
+    assert owners == [resume["previous"]] * 8 + [resume["current"]] * 8
+    resume["owners"] = owners
     control = ray.get(learner.control_report.remote())
     assert control["held_out"] == final
     assert control["checkpoints"][0]["direct"] == initial["digest"]
@@ -444,6 +492,7 @@ def train_sequence(learner, rollout, harness, slot):
         "portfolio": portfolio,
         "priority": priority,
         "direct_control": control,
+        "resume": resume,
         "acknowledgements": {"schema": "cpu-update-ack/v1", "records": receipts},
         "transport": {"schema": SCHEMA, "batches": transfers},
         "behavior": {
@@ -544,6 +593,7 @@ def run():
     ray.init(address="auto")
     capacity = inspect_site()
     learner = Learner.remote()
+    learners = [learner]
     rollout = Rollout.remote()
     try:
         workers, original = survey(learner, rollout)
@@ -595,7 +645,7 @@ def run():
         assert final["expected_reward"] > warm["expected_reward"]
         report = {
             "schema": "cpu-bandit/v1",
-            "sequence": verify_sequence(learner, rollout, workers),
+            "sequence": verify_sequence(learners, rollout, workers),
             "ray": ray.__version__,
             "torch": torch.__version__,
             "workers": workers,
@@ -617,7 +667,7 @@ def run():
         print("CPU_REPORT " + json.dumps(report, allow_nan=False), flush=True)
     finally:
         ray.kill(rollout)
-        ray.kill(learner)
+        ray.kill(learners[-1])
         ray.shutdown()
 
 

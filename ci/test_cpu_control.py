@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from cpu_control import DirectControl, UpdateReceipt
+from cpu_control import DirectControl, UpdateReceipt, freeze_training, restore_training
 from cpu_harness import execute
 from cpu_sequence import STEPS, SequencePolicy
 from cpu_trajectory import consume, pack, receipt_digest
@@ -101,3 +101,56 @@ class ReceiptTests(unittest.TestCase):
         state["exp_avg"].add_(1)
         with self.assertRaisesRegex(RuntimeError, "optimizer changed"):
             self.updates.lookup(self.policy, auth, result[-1])
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        self.wire = SequencePolicy()
+        self.control = DirectControl(self.wire)
+        self.updates = UpdateReceipt()
+        self.control.train(self.wire)
+        for _ in range(8):
+            request, response, behavior, auth, payload = self.sample()
+            self.advance(self.wire, self.control, self.updates, request, response, behavior, auth, payload)
+        self.auth = auth
+        self.packet = payload
+        self.expected = self.updates.lookup(self.wire, auth, hashlib.sha256(payload).hexdigest())
+        self.blob = freeze_training(self.wire, self.control, self.updates)
+        self.checksum = hashlib.sha256(self.blob).hexdigest()
+
+    def sample(self):
+        batch, behavior = self.wire.sample()
+        ticket = (f"train-{self.wire.version - 1}", 1, "lease")
+        request = "producer", batch
+        response = "executor", execute(batch), ticket
+        auth = "producer", "executor", ticket, receipt_digest(response)
+        return request, response, behavior, auth, pack(request, response, behavior)
+
+    @staticmethod
+    def advance(wire, control, updates, request, response, behavior, auth, packet):
+        result = updates.apply(wire, packet, auth)
+        control.step(wire, request, response, behavior, auth, result[:4])
+
+    def test_resume_matches_uninterrupted_training(self):
+        recovered = restore_training(self.blob, self.checksum, self.auth, self.expected)
+        wire, control, updates = recovered
+        self.assertEqual(updates.apply(wire, self.packet, self.auth), "stale")
+        self.assertEqual(updates.lookup(wire, self.auth, self.expected[0][-1]), self.expected)
+        for _ in range(8):
+            inputs = self.sample()
+            self.advance(self.wire, self.control, self.updates, *inputs)
+            self.advance(*recovered, *inputs)
+            self.assertEqual(self.updates.state, updates.state)
+        self.assertEqual(self.control.report(self.wire), control.report(wire))
+
+    def test_wrong_context_corruption_or_unpaired_state(self):
+        with self.assertRaisesRegex(ValueError, "digest"):
+            restore_training(self.blob[:-1], self.checksum, self.auth, self.expected)
+        with self.assertRaisesRegex(ValueError, "context"):
+            restore_training(self.blob, self.checksum, ("retired", *self.auth[1:]), self.expected)
+        with self.assertRaisesRegex(ValueError, "context"):
+            restore_training(self.blob, self.checksum, self.auth, (self.expected[0], (8, "x", "y")))
+        next(iter(self.control.direct.optimizer.state.values()))["exp_avg"].add_(1)
+        with self.assertRaisesRegex(ValueError, "unpaired"):
+            freeze_training(self.wire, self.control, self.updates)
