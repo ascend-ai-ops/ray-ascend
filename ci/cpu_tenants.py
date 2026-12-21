@@ -1,11 +1,15 @@
 """Two tenant-bound actors on a shared CPU node. Only synthetic, pure tools."""
 
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
 from cpu_harness import execute, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import digest
+from cpu_recovery import controller
 
 TENANTS = ("red", "blue")
 TABLES = {"red": 1, "blue": 2}
@@ -128,8 +132,40 @@ def accept(slot, ledger, receipt):
                 success=sum(rewards) if status == "returned" else 0)
 
 
+def authorize_retry(tenant, gate, receive_late, peer):
+    """Keep the trusted driver alive while the retry authority restarts."""
+    slot = gate.slot
+    if gate.state != "draining" or gate.epoch != 1 or slot.active[1] != 1:
+        raise RuntimeError("missing paused first attempt")
+    task = slot.active[0]
+    binding = digest([tenant, gate.epoch, slot.executor, slot.active])
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / "lease.db"
+        code = controller(path, "park", binding)
+        early = controller(path, "resume", binding)
+        foreign = controller(path, "terminal", digest([tenant, gate.epoch, *peer[:2]]))
+        if early != "blocked" or foreign != "foreign":
+            raise RuntimeError("unverified recovery")
+
+        receipt = receive_late()  # accept() verifies identity, ticket, trace and deadline
+        if gate.state != "paused" or slot.events[-1]["status"] != "expired":
+            raise RuntimeError("expected terminal expiration")
+        closed = controller(path, "terminal", digest([tenant, gate.epoch, *receipt[:2]]))
+        if closed != "closed":
+            raise RuntimeError("unmatched terminal receipt")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = sorted(pool.map(lambda _: controller(path, "resume", binding), range(2)))
+        replay = controller(path, "terminal", binding)
+        final = controller(path, "resume", binding)
+        if claims != ["granted", "spent"] or replay != "duplicate" or final != "spent":
+            raise RuntimeError("retry authority failed")
+    return receipt, dict(task=task, exit_code=code, before=early, peer=foreign,
+                         terminal=closed, claims=claims, replay=replay, final=final)
+
+
 def exercise(ray, actors, slots, ledgers):
     events = {t: [] for t in TENANTS}
+    recovery = {}
     gates = {t: Admission(slots[t]) for t in TENANTS}
 
     def launch(tenant, group, timeout=10000):
@@ -170,7 +206,7 @@ def exercise(ray, actors, slots, ledgers):
         else:
             raise ValueError("cross-tenant receipt accepted")
         receive(fast, launch(fast, group + 1))
-        original = receive(slow, late)
+        original, recovery[slow] = authorize_retry(slow, gate, lambda: receive(slow, late), other)
         start, end = original[-2:]
         if not all(start <= e["start"] < e["end"] <= end for e in events[fast][-2:]):
             raise ValueError("peer did not finish both groups during slow call")
@@ -185,7 +221,7 @@ def exercise(ray, actors, slots, ledgers):
             raise RuntimeError("unsafe resume transition")
         receive(slow, launch(slow, group))
         receive(slow, launch(slow, group + 1))
-    return events, {t: gates[t].audit for t in TENANTS}
+    return events, {t: gates[t].audit for t in TENANTS}, recovery
 
 
 def run(shared, node):
@@ -202,7 +238,7 @@ def run(shared, node):
         if len({v[0] for v in ids.values()}) != 2 or any(v[1] != node for v in ids.values()):
             raise ValueError("unexpected tenant placement")
         slots = {t: ToolSlot(ids[t][0]) for t in TENANTS}
-        events, audit = exercise(ray, actors, slots, ledgers)
+        events, audit, recovery = exercise(ray, actors, slots, ledgers)
         if any(slot.active is not None for slot in slots.values()):
             raise RuntimeError("unresolved tenant lease")
     finally:
@@ -214,6 +250,7 @@ def run(shared, node):
             raise RuntimeError("tenant capacity still reserved")
         time.sleep(0.2)
     return {
+        "recovery": {"schema": "cpu-restart/v1", "audit": recovery},
         "admission": {"schema": "cpu-drain/v1", "audit": audit},
         "schema": "cpu-tenants/v1", "workload": digest(shared), "node": node,
         "actors": {t: ids[t][0] for t in TENANTS}, "events": events,

@@ -259,3 +259,18 @@ states, outcomes and the count of terminal receipts.
 
 Control state is local to this test driver. These simulated actions do not
 operate on repository pause markers, external schedulers or customer resources.
+
+### Retry authority restart
+
+Before accepting each late receipt the driver starts a short-lived controller.
+It commits the paused attempt binding (tenant, epoch, actor and ticket digest)
+to a temporary SQLite journal and exits abruptly with code 73. A replacement
+refuses early resume and an unrelated terminal receipt. After the driver verifies
+the late result, two processes compete for the same retry permission. Exactly
+one may consume it. Replaying the receipt cannot rearm a spent permission.
+The driver resumes only after these checks and issues one retry as before.
+
+This tests one local controller restart per tenant. The Ray driver, object
+references, admission gates and actors survive throughout. A lost response
+after spending permission requires reconciliation. There is no guarantee of
+exactly-once external effects or recovery from host or driver failure.

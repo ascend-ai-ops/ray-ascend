@@ -1,8 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sqlite3
 import unittest
 from unittest.mock import patch
 
 from cpu_harness import execute
 from cpu_lease import ToolSlot
+from cpu_recovery import controller, transition
 from cpu_tenants import Admission, ScopedTools, accept, grants
 from test_cpu_portfolio import workload
 
@@ -93,3 +98,32 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(gate.state, "paused")
         self.assertEqual(gate.command(2, "resume"), "resume")
         self.assertEqual(gate.state, "open")
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_reopen_and_competing_controllers(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "journal.db"
+            self.assertEqual(controller(path, "park", "a"), 73)
+            self.assertEqual(controller(path, "terminal", "b"), "foreign")
+            self.assertEqual(controller(path, "resume", "a"), "blocked")
+            self.assertEqual(controller(path, "terminal", "a"), "closed")
+            self.assertEqual(controller(path, "terminal", "a"), "duplicate")
+            self.assertEqual(controller(path, "resume", "b"), "foreign")
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                claims = list(pool.map(lambda _: controller(path, "resume", "a"), range(3)))
+            self.assertCountEqual(claims, ["granted", "spent", "spent"])
+            self.assertEqual(controller(path, "terminal", "a"), "duplicate")
+            with self.assertRaises(RuntimeError):
+                controller(path, "park", "a")
+            self.assertEqual(controller(path, "resume", "a"), "spent")
+
+    def test_missing_or_corrupted_journal(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "journal.db"
+            with self.assertRaises(sqlite3.OperationalError):
+                transition(path, "resume", "a")
+            self.assertFalse(path.exists())
+            path.write_bytes(b"unreadable journal")
+            with self.assertRaises(sqlite3.DatabaseError):
+                transition(path, "terminal", "a")
