@@ -3,7 +3,7 @@ import unittest
 
 import torch
 
-from cpu_control import DirectControl, UpdateReceipt, freeze_training, restore_training
+from cpu_control import DirectControl, UpdateReceipt, WeightChannel, freeze_training, restore_training
 from cpu_harness import execute
 from cpu_sequence import STEPS, SequencePolicy
 from cpu_trajectory import consume, pack, receipt_digest
@@ -154,3 +154,31 @@ class ResumeTests(unittest.TestCase):
         next(iter(self.control.direct.optimizer.state.values()))["exp_avg"].add_(1)
         with self.assertRaisesRegex(ValueError, "unpaired"):
             freeze_training(self.wire, self.control, self.updates)
+
+
+class PublicationTests(unittest.TestCase):
+    def test_fence_and_version(self):
+        policy = SequencePolicy()
+        channel = WeightChannel(policy)
+        version, weights, _ = policy.checkpoint()
+        producer = SequencePolicy()
+        torch.set_num_threads(1)
+        producer.supervised()
+        first = producer.checkpoint()
+        self.assertEqual(channel.install(None, first), "retired")
+        self.assertTrue(channel.rotate(None, "old", version, weights))
+        self.assertFalse(channel.rotate("old", "new", version, "wrong"))
+        self.assertFalse(channel.rotate("old", "new", 1, weights))
+        self.assertTrue(channel.rotate("old", "new", version, weights))
+        self.assertFalse(channel.rotate("new", "old", version, weights))
+        self.assertEqual(channel.install("old", first), "retired")
+        with self.assertRaises(ValueError):
+            channel.install("new", (True, *first[1:]))
+        with self.assertRaises(ValueError):
+            channel.install("new", (2, *first[1:]))
+        with self.assertRaises(ValueError):
+            channel.install("new", (1, "wrong", first[2]))
+        self.assertEqual(policy.checkpoint()[:2], (version, weights))
+        self.assertEqual(channel.install("new", first), first[1])
+        self.assertEqual(channel.install("new", first), "stale")
+        self.assertEqual(policy.checkpoint()[:2], first[:2])

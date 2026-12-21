@@ -338,3 +338,20 @@ Local tests compare all subsequent steps against uninterrupted training. The
 Ray trial compares the two restored paths. This tests a controlled process
 loss after confirmation, with a surviving driver and sampler. No unconfirmed
 update, durable storage or physical node failure is covered.
+
+### Learner exit before acknowledgement and sampler publication
+
+The next trial moves the fault earlier. After applying and comparing batch 8,
+the learner deposits a version 9 checkpoint with a separate volatile Ray actor,
+then exits without acknowledging the update to the driver. The driver seals
+the old writer's record, checks the exported trajectory binding, and restores
+the replacement. Without that record the experiment stops. No resubmission
+is authorized on an unknown outcome.
+
+Before synchronization, the driver rotates publisher identity only if the
+sampler still has the original version 8 weights. Inject a publication tagged
+with the retired identity and verify no change. Accept version 9 from the
+successor once and reject its duplicate. Identity tags are a routing check
+inside a trusted synthetic cluster, not authentication. The driver, sampler
+and checkpoint holder survive the injected fault. No external storage, host
+failure, or crash before checkpoint deposit is exercised.

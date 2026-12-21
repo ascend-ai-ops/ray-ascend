@@ -167,3 +167,31 @@ def restore_training(blob, expected_hash, authority, expected):
     updates.binding = authority, data["packet"]
     updates.result, updates.state = data["result"], state
     return wire, control, updates
+
+
+class WeightChannel:
+    """Single sampler, trusted driver, monotonically increasing model versions."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self.publisher = None
+        self.retired = set()
+
+    def rotate(self, old, new, version, weights):
+        if (old != self.publisher or type(new) is not str or not new or new == old
+                or new in self.retired or type(version) is not int
+                or version != self.policy.version or weights != fingerprint(self.policy.model)):
+            return False
+        if old is not None:
+            self.retired.add(old)
+        self.publisher = new
+        return True
+
+    def install(self, sender, checkpoint):
+        if self.publisher is None or sender != self.publisher:
+            return "retired"
+        if type(checkpoint[0]) is not int:
+            raise ValueError("invalid publication version")
+        if checkpoint[0] <= self.policy.version:
+            return "stale"
+        return self.policy.install(checkpoint)

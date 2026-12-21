@@ -12,13 +12,13 @@ import ray
 import torch
 from torch import nn
 
-from cpu_control import DirectControl, UpdateReceipt, freeze_training, restore_training
+from cpu_control import DirectControl, UpdateReceipt, WeightChannel, freeze_training, restore_training
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import compare, evaluate_priority
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
-from cpu_tenants import run as run_tenants
+from cpu_tenants import ReceiptHolder, run as run_tenants
 from cpu_trajectory import SCHEMA, pack, receipt_digest
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
@@ -79,8 +79,21 @@ class Learner(Policy):
         self.control.step(self.sequence, request, response, behavior, authority, observed)
         return self.identity()
 
-    def freeze(self):
-        return freeze_training(self.sequence, self.control, self.updates)
+    def commit_then_exit(self, packet, request, response, behavior, holder, writer):
+        result = self.sequence_update(packet)
+        if not isinstance(result, tuple) or result[0] != "updated":
+            raise RuntimeError("update was not applied")
+        owner = self.compare_direct(request, response, behavior, result[:4])
+        blob = freeze_training(self.sequence, self.control, self.updates)
+        record = (owner, self.ticket, blob, hashlib.sha256(blob).hexdigest(),
+                  result, self.updates.state)
+        if not ray.get(holder.put.remote(writer, record), timeout=10):
+            raise RuntimeError("checkpoint was not deposited")
+        # No training acknowledgement or model publication reaches the driver.
+        ray.actor.exit_actor()
+
+    def publication(self):
+        return self.identity(), self.sequence.checkpoint()
 
     def resume(self, blob, checksum, authority, expected):
         if self.sequence.version or hasattr(self, "control"):
@@ -158,8 +171,13 @@ class Learner(Policy):
 
 @ray.remote(num_cpus=1, resources={"rollout": 1}, max_restarts=0)
 class Rollout(Policy):
-    def sequence_load(self, checkpoint):
-        return self.sequence.install(checkpoint)
+    def rotate(self, old, new, version, weights):
+        if not hasattr(self, "channel"):
+            self.channel = WeightChannel(self.sequence)
+        return self.channel.rotate(old, new, version, weights)
+
+    def sequence_load(self, publication):
+        return self.channel.install(*publication)
 
     @ray.method(num_returns=2)
     def sequence_sample(self):
@@ -176,6 +194,10 @@ class Rollout(Policy):
     def held_commands(self):
         batch, _ = self.sequence.sample(held_out=True)
         return self.identity(), batch
+
+    def sequence_status(self):
+        version, weights, _ = self.sequence.checkpoint()
+        return dict(version=version, digest=weights)
 
     def sequence_eval(self):
         return self.sequence.evaluate()
@@ -320,18 +342,21 @@ def leased_call(slot, harness, task, batch, *, inject_timeout=False):
     raise TimeoutError("no timely tool response")
 
 
-def reconcile_update(learner, packet, packet_hash, ticket, receipt_hash, version):
-    """Lose only the acknowledgement. Query the live learner using independent metadata."""
+def reconcile_update(learner, packet, packet_hash, ticket, receipt_hash, version, replace=None):
+    """Reconcile the live or restored learner against independently exported metadata."""
     def lookup(key):
         return ray.get(learner.update_receipt.remote(key, ticket, receipt_hash), timeout=10)
 
     if lookup(packet_hash) is not None:
         raise RuntimeError("premature update receipt")
-    ref = learner.sequence_update.remote(packet)
-    ready, _ = ray.wait([ref], timeout=15)
-    if not ready:
-        raise RuntimeError("unknown learner outcome")
-    del ready, ref  # Drop the result without ray.get.
+    if replace is not None:
+        learner = replace()
+    else:
+        ref = learner.sequence_update.remote(packet)
+        ready, _ = ray.wait([ref], timeout=15)
+        if not ready:
+            raise RuntimeError("unknown learner outcome")
+        del ready, ref  # Drop the result without ray.get.
     other = ("0" if packet_hash[0] != "0" else "1") + packet_hash[1:]
     if lookup(other) is not None:
         raise RuntimeError("unrelated update receipt")
@@ -350,26 +375,47 @@ def reconcile_update(learner, packet, packet_hash, ticket, receipt_hash, version
     return result, audit
 
 
-def replace_learner(learners, packet, authority, outcome, ack):
-    """Fault injection at a confirmed batch boundary with a surviving driver."""
+def replace_learner(learners, rollout, packet, packet_hash, authority, batch, response, behavior):
+    """Recover a deposited update after the learner exits before acknowledging it."""
     old = learners[-1]
     previous = ray.get(old.identity.remote())
-    blob = ray.get(old.freeze.remote(), timeout=15)
-    checksum = hashlib.sha256(blob).hexdigest()
-    expected = outcome, (ack["version"], ack["weights"], ack["adam"])
-    ray.kill(old, no_restart=True)
+    reader, writer = os.urandom(16).hex(), os.urandom(16).hex()
+    holder = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(ReceiptHolder).remote(reader)
+    ticket = authority[2]
+    try:
+        if not ray.get(holder.arm.remote(reader, writer, previous, ticket), timeout=15):
+            raise RuntimeError("checkpoint holder not ready")
+        try:
+            ray.get(old.commit_then_exit.remote(
+                packet, batch, response, behavior, holder, writer,
+            ), timeout=25)
+        except ray.exceptions.RayActorError:
+            pass
+        else:
+            raise RuntimeError("expected learner loss")
+        record = ray.get(holder.seal.remote(reader, previous, ticket), timeout=10)
+        if not record or record[:2] != (previous, ticket):
+            raise RuntimeError("no committed checkpoint, stop before publication")
+        _, _, blob, checksum, outcome, state = record
+        if outcome[-1] != packet_hash or state[0] != 9:
+            raise RuntimeError("checkpoint does not match exported batch")
+    finally:
+        ray.kill(holder, no_restart=True)
+    expected = outcome, state
     new = Learner.remote()
     learners.append(new)
     current, node = ray.get(new.resume.remote(blob, checksum, authority, expected), timeout=60)
     if current == previous:
         raise RuntimeError("old learner still active")
-    duplicate = ray.get(new.sequence_update.remote(packet), timeout=10)
-    retrieved = ray.get(new.update_receipt.remote(ack["packet"], *authority[2:]), timeout=10)
-    if duplicate != "stale" or retrieved != expected:
+    retrieved = ray.get(new.update_receipt.remote(packet_hash, *authority[2:]), timeout=10)
+    if retrieved != expected:
         raise RuntimeError("restored learner did not preserve the committed update")
+    source_version, source_hash = ray.get(batch)[1][:2]
+    if not ray.get(rollout.rotate.remote(previous, current, source_version, source_hash)):
+        raise RuntimeError("sampler moved before confirmation")
     return dict(schema="cpu-learner-resume/v1", previous=previous, current=current,
-                node=node, version=ack["version"], weights=ack["weights"], adam=ack["adam"],
-                packet=ack["packet"], duplicate=duplicate, receipt_matched=True)
+                node=node, version=state[0], weights=state[1], adam=state[2],
+                packet=packet_hash, receipt_matched=True)
 
 
 def train_sequence(learners, rollout, harness, slot):
@@ -379,7 +425,9 @@ def train_sequence(learners, rollout, harness, slot):
     initial = ray.get(rollout.sequence_eval.remote())
     start, end = ray.get(learner.sequence_train.remote())
     assert end < start
-    ray.get(rollout.sequence_load.remote(learner.sequence_checkpoint.remote()))
+    publisher = ray.get(learner.identity.remote())
+    assert ray.get(rollout.rotate.remote(None, publisher, initial["version"], initial["digest"]))
+    ray.get(rollout.sequence_load.remote(learner.publication.remote()))
     warm = ray.get(rollout.sequence_eval.remote())
     assert warm["version"] == 1
     assert warm["exact_matches"] > initial["exact_matches"]
@@ -424,9 +472,18 @@ def train_sequence(learners, rollout, harness, slot):
             )
             assert rejected == "invalid_behavior"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
+        def recover():
+            nonlocal resume
+            authority = ray.get(batch)[0], slot.executor, ticket, expected_receipt
+            resume = replace_learner(
+                learners, rollout, packet, batch_digest, authority, batch, response, behavior,
+            )
+            return learners[-1]
+
         if step in (0, 7, 15):
             outcome, audit = reconcile_update(
                 learner, packet, batch_digest, ticket, expected_receipt, model_version,
+                recover if step == 7 else None,
             )
             receipts.append(audit)
         else:
@@ -435,14 +492,15 @@ def train_sequence(learners, rollout, harness, slot):
         assert result == "updated"
         assert imported_digest == batch_digest
         # Use the original objects. Never derive the reference from the wire payload.
-        owner = ray.get(learner.compare_direct.remote(
-            batch, response, behavior, (result, counts, successes, error)
-        ))
-        owners.append(owner)
         if step == 7:
-            authority = ray.get(batch)[0], slot.executor, ticket, expected_receipt
-            resume = replace_learner(learners, packet, authority, outcome, receipts[-1])
             learner = learners[-1]
+            resume["duplicate"] = audit["duplicate"]
+            owner = resume["previous"]  # The old actor compared before deposit.
+        else:
+            owner = ray.get(learner.compare_direct.remote(
+                batch, response, behavior, (result, counts, successes, error)
+            ))
+        owners.append(owner)
         transfers.append({
             "task": ticket[0], "attempt": ticket[1], "version": model_version,
             "bytes": length, "sha256": imported_digest,
@@ -457,8 +515,23 @@ def train_sequence(learners, rollout, harness, slot):
             )
             assert replay == "stale"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
-        weights = learner.sequence_checkpoint.remote()
-        synced = ray.get(rollout.sequence_load.remote(weights))
+        publication = learner.publication.remote()
+        if step == 7:
+            sender, weights = ray.get(publication)
+            assert sender == resume["current"] and weights[:2] == (9, resume["weights"])
+            retired = ray.get(rollout.sequence_load.remote((resume["previous"], weights)))
+            assert retired == "retired"
+            prior = ray.get(rollout.sequence_status.remote())
+            assert prior["version"] == 8 and prior["digest"] == ray.get(batch)[1][1]
+        synced = ray.get(rollout.sequence_load.remote(publication))
+        if step == 7:
+            repeated = ray.get(rollout.sequence_load.remote(publication))
+            after = ray.get(rollout.sequence_status.remote())
+            assert repeated == "stale" and after["version"] == 9
+            assert synced == after["digest"] == resume["weights"]
+            boundary = dict(schema="cpu-publication/v1", fault="exit_before_ack",
+                            before=prior["digest"], after=synced, retired=retired,
+                            repeated=repeated, sender=sender, version=after["version"])
     final = ray.get(rollout.sequence_eval.remote())
     assert owners == [resume["previous"]] * 8 + [resume["current"]] * 8
     resume["owners"] = owners
@@ -492,6 +565,7 @@ def train_sequence(learners, rollout, harness, slot):
         "portfolio": portfolio,
         "priority": priority,
         "direct_control": control,
+        "publication": boundary,
         "resume": resume,
         "acknowledgements": {"schema": "cpu-update-ack/v1", "records": receipts},
         "transport": {"schema": SCHEMA, "batches": transfers},
