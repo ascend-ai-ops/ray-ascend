@@ -236,3 +236,66 @@ def evaluate_priority(shared, executor, invoke, clock):
         "recommendation": "reject" if regressions else "retest",
         "strategy_score": None, "auto_promote": False,
     }
+
+
+SERVICE_SEED = "paired-services-20261221-v1"
+
+
+def service_case(dataset):
+    def rank(label, n):
+        return sorted(range(n), key=lambda i: digest([SERVICE_SEED, dataset, label, i]))
+
+    groups = rank("components", GROUPS)
+    pairs = [groups[i:i + 2] for i in range(0, GROUPS, 2)]
+    slow = rank("delays", GROUPS)[:dataset - 8]
+    return dict(dataset=dataset, services=pairs, protected=pairs[0],
+                faults=[(g, 1) for g in slow] + [(slow[0], 2)], order=rank("rows", 32))
+
+
+def service_score(events, pairs):
+    """A service requires both complete batches, without partial credit."""
+    done = {e["group"] for e in events if e["success"] == GROUP_SIZE}
+    return [int(set(pair) <= done) for pair in pairs]
+
+
+def evaluate_services(shared, executor, invoke, clock):
+    producer, (version, checkpoint, rows, tokens) = shared
+    if len(rows) != 32 or len(tokens) != 32 or len({tuple(r) for r in rows}) != 32:
+        raise ValueError("invalid service inputs")
+    cases = [service_case(i) for i in range(10, 14)]
+    manifest = dict(schema="cpu-service/v1", seed=SERVICE_SEED, cases=cases,
+                    workload=digest(shared), producer=producer, executor=executor,
+                    version=version, checkpoint=checkpoint, harness=VERSION, policies=SCHEDULES,
+                    call_limit=36, retry_limit=1, timeout_ms=10000, fault_timeout_ms=10,
+                    stop="queue_empty_or_batch_limit", guard="first_pair_and_total_per_window")
+    frozen = digest(manifest)
+    keys = ("calls", "expired", "retried", "unattempted", "success", "unmet")
+    totals = {p: dict.fromkeys(keys + ("services", "protected_services", "incomplete"), 0)
+              for p in SCHEDULES}
+    windows, losses = [], []
+    for case in cases:
+        table = case["dataset"]
+        order = case["order"]
+        work = producer, (version, checkpoint, [rows[i] for i in order], [tokens[i] for i in order])
+        window, scores = {}, {}
+        for policy in (SCHEDULES if table % 2 == 0 else reversed(SCHEDULES)):
+            result = run_window(policy, "service", work, executor, invoke, clock, case=case)
+            if (digest(manifest) != frozen or digest(shared) != manifest["workload"]
+                    or result["calls"] != manifest["call_limit"]):
+                raise ValueError("changed service inputs or budget")
+            scores[policy] = service_score(result["events"], case["services"])
+            cost = totals[policy]
+            for key in keys:
+                cost[key] += result[key]
+            cost["services"] += sum(scores[policy])
+            cost["protected_services"] += scores[policy][0]
+            cost["incomplete"] += len(case["services"]) - sum(scores[policy])
+            window[policy] = [[e["group"], e["attempt"], e["success"], e["elapsed_ns"],
+                               e["wait_expired"]] for e in result["events"]]
+        old, new = (scores[p] for p in SCHEDULES)
+        if sum(new) < sum(old) or new[0] < old[0]:
+            losses.append(table)
+        windows.append(window)
+    return dict(manifest=manifest, manifest_digest=frozen, windows=windows, totals=totals,
+                regressions=losses, recommendation="reject" if losses else "retest",
+                strategy_score=None, auto_promote=False)

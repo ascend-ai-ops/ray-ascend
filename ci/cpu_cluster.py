@@ -15,7 +15,7 @@ from torch import nn
 from cpu_control import DirectControl, UpdateReceipt, WeightChannel, freeze_training, restore_training
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
-from cpu_portfolio import compare, evaluate_priority
+from cpu_portfolio import compare, evaluate_priority, evaluate_services
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
 from cpu_tenants import ReceiptHolder, run as run_tenants
@@ -557,6 +557,7 @@ def train_sequence(learners, rollout, harness, slot):
         return status, receipt
 
     portfolio = compare((producer, held), executor, invoke, time.monotonic_ns)
+    services = evaluate_services((producer, held), executor, invoke, time.monotonic_ns)
     priority = evaluate_priority((producer, held), executor, invoke, time.monotonic_ns)
     assert ray.get(learner.sequence_checkpoint.remote())[:2] == held[:2]
     assert sum(calls.values()) == STEPS * COPIES * len(prompts(False))
@@ -564,6 +565,7 @@ def train_sequence(learners, rollout, harness, slot):
         "schema": "cpu-sequence/v1",
         "portfolio": portfolio,
         "priority": priority,
+        "services": services,
         "direct_control": control,
         "publication": boundary,
         "resume": resume,

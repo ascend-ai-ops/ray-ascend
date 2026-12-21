@@ -36,7 +36,7 @@ from pathlib import Path
 lines = Path("cpu-run.log").read_text().splitlines()
 report, = [json.loads(s.removeprefix("CPU_REPORT ")) for s in lines if s.startswith("CPU_REPORT ")]
 report["commit"] = os.environ.get("GITHUB_SHA")
-Path("cpu-report.json").write_text(json.dumps(report, indent=2) + "\n")
+Path("cpu-report.json").write_text(json.dumps(report, separators=(",", ":")) + "\n")
 if "GITHUB_STEP_SUMMARY" in os.environ:
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print("Two Ray nodes in two Docker containers on one CPU runner\n", file=out)
@@ -70,6 +70,11 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             keys = ("calls", "expired", "retried", "success", "protected")
             print("|" + name + "|" + "|".join(str(total[k]) for k in keys) + "|", file=out)
         print("\nShadow recommendation", trial["recommendation"], file=out)
+        services = seq["services"]
+        print("\nPaired synthetic services on new tables\n", file=out)
+        for name, total in services["totals"].items():
+            print(name, total, file=out)
+        print("\nService recommendation", services["recommendation"], file=out)
         priority = seq["priority"]
         print("\nHeld-out synthetic tables, separate priority trial\n", file=out)
         print("|Policy|Calls|Expired|Retries|Succeeded|Protected|", file=out)

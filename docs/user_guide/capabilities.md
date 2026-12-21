@@ -355,3 +355,20 @@ successor once and reject its duplicate. Identity tags are a routing check
 inside a trusted synthetic cluster, not authentication. The driver, sampler
 and checkpoint holder survive the injected fault. No external storage, host
 failure, or crash before checkpoint deposit is exercised.
+
+### Paired service scheduling on new synthetic tables
+
+Freeze the seed paired-services-20261221-v1, tables 10 through 13 and all
+arrival permutations before either arm runs. Each window pairs eight groups
+into four services. A service needs two complete four-command groups. Protect
+the first pair. Inject two to five first-attempt timeouts respectively, with
+one group also failing on retry. The scheduler sees priorities and completed
+attempts only. Alternate arm order. Stop after nine groups or an empty queue,
+allow one retry per group, and require both arms to spend 36 calls per window.
+Reject the candidate on any window losing a protected service or reducing the
+total service count. No automatic promotion or strategic reward is possible.
+
+The Ray tool actor operates on fresh operands. Service grouping and fault
+patterns change while the model, held commands and Harness remain fixed.
+This evaluates scheduling with compound completion criteria. It does not
+establish model generalization, customer performance or independent review.

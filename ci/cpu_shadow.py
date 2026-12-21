@@ -93,6 +93,11 @@ def review(seq):
             costs["all_sequence_calls"] += costs["priority_calls"]
             costs["priority_recommendation"] = priority["recommendation"]
             costs["missing"] = "independent_service_workload_and_review"
+        if "services" in seq:
+            services = seq["services"]
+            costs["service_calls"] = sum(arm["calls"] for arm in services["totals"].values())
+            costs["all_sequence_calls"] += costs["service_calls"]
+            costs["service_recommendation"] = services["recommendation"]
         if "tenants" in seq:
             costs["tenant_calls"] = seq["tenants"]["calls"]
             costs["all_sequence_calls"] += costs["tenant_calls"]

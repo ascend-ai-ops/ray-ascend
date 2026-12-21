@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from cpu_harness import execute, verify
 from cpu_portfolio import compare, digest, evaluate_priority, run_window
+from cpu_portfolio import evaluate_services, service_score
 
 
 def workload():
@@ -103,3 +104,37 @@ class PortfolioTests(unittest.TestCase):
             trial = evaluate_priority(workload(), "h", invoke, lambda: 0)
         self.assertEqual(trial["recommendation"], "reject")
         self.assertTrue(trial["regressions"])
+
+
+class ServiceTests(unittest.TestCase):
+    def test_pair_requires_all_eight_commands(self):
+        events = [dict(group=0, success=4), dict(group=1, success=3),
+                  dict(group=2, success=4), dict(group=3, success=4)]
+        self.assertEqual(service_score(events, [[0, 1], [2, 3]]), [0, 1])
+
+    def test_frozen_pairs_and_costs(self):
+        result = evaluate_services(workload(), "h", invoke, lambda: 0)
+        manifest = result["manifest"]
+        self.assertEqual(digest(manifest), result["manifest_digest"])
+        for table, case in enumerate(manifest["cases"], 10):
+            self.assertEqual(case["dataset"], table)
+            self.assertEqual(sorted(sum(case["services"], [])), list(range(8)))
+            self.assertEqual(case["protected"], case["services"][0])
+            self.assertEqual(len(case["faults"]), table - 7)
+        self.assertEqual(result["regressions"], [13])
+        self.assertEqual(result["recommendation"], "reject")
+        for arm in result["totals"].values():
+            self.assertEqual(arm["calls"], 144)
+            self.assertEqual(arm["services"] + arm["incomplete"], 16)
+            self.assertEqual(arm["success"] + arm["unmet"], 128)
+        self.assertIsNone(result["strategy_score"])
+        self.assertFalse(result["auto_promote"])
+
+    def test_table_or_task_substitution(self):
+        def substitute(slot, task, request, delayed):
+            return invoke(slot, task, (*request[:2], 8), delayed)
+
+        with self.assertRaisesRegex(ValueError, "unrelated"):
+            evaluate_services(workload(), "h", substitute, lambda: 0)
+        with self.assertRaises(ValueError):
+            execute(workload()[1], 14)
