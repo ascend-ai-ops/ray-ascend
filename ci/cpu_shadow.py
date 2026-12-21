@@ -98,6 +98,11 @@ def review(seq):
             costs["service_calls"] = sum(arm["calls"] for arm in services["totals"].values())
             costs["all_sequence_calls"] += costs["service_calls"]
             costs["service_recommendation"] = services["recommendation"]
+        if "dependencies" in seq:
+            trial = seq["dependencies"]
+            costs["dependency_calls"] = sum(arm["calls"] for arm in trial["totals"].values())
+            costs["all_sequence_calls"] += costs["dependency_calls"]
+            costs["dependency_recommendation"] = trial["recommendation"]
         if "tenants" in seq:
             costs["tenant_calls"] = seq["tenants"]["calls"]
             costs["all_sequence_calls"] += costs["tenant_calls"]

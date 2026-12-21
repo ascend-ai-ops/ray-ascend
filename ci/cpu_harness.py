@@ -24,7 +24,7 @@ def _check(prompt, command):
 
 
 def table_version(dataset):
-    if type(dataset) is not int or not (0 <= dataset <= 8 or 10 <= dataset <= 13):
+    if type(dataset) is not int or not (0 <= dataset <= 8 or 10 <= dataset <= 17):
         raise ValueError("unknown synthetic table")
     return VERSION if dataset == 0 else f"{VERSION}/holdout-{dataset}"
 

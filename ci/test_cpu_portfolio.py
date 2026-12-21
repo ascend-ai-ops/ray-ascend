@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from cpu_harness import execute, verify
 from cpu_portfolio import compare, digest, evaluate_priority, run_window
-from cpu_portfolio import evaluate_services, service_score
+from cpu_portfolio import evaluate_services, next_component, service_score
 
 
 def workload():
@@ -137,4 +137,32 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unrelated"):
             evaluate_services(workload(), "h", substitute, lambda: 0)
         with self.assertRaises(ValueError):
-            execute(workload()[1], 14)
+            execute(workload()[1], 18)
+
+
+class DependencyTests(unittest.TestCase):
+    def test_lost_partner_defers_work(self):
+        pairs = [[2, 7], [3, 0], [6, 1], [5, 4]]
+        queue = [(7, 1), (0, 1), (1, 1), (3, 1), (4, 1), (5, 1), (6, 1)]
+        self.assertEqual(next_component(queue, pairs, [], 7), (0, 1))
+        self.assertEqual(next_component([(2, 2), *queue], pairs, [], 8), (2, 2))
+        self.assertEqual(next_component(queue, pairs, [dict(group=2, success=4)], 7), (7, 1))
+
+    def test_one_slot_left_completes_an_open_pair(self):
+        pairs = [[0, 1], [2, 3], [4, 5], [6, 7]]
+        queue = [(0, 1), (1, 1), (3, 2)]
+        self.assertEqual(next_component(queue, pairs, [dict(group=2, success=4)], 1), (3, 2))
+        self.assertEqual(next_component(queue, pairs, [], 1), (0, 1))
+
+    def test_old_counterexample_and_fresh_tables(self):
+        result = evaluate_services(workload(), "h", invoke, lambda: 0, dependency=True)
+        manifest = result["manifest"]
+        self.assertEqual([c["dataset"] for c in manifest["cases"]], [13, 14, 15, 16, 17])
+        self.assertEqual(digest(manifest), result["manifest_digest"])
+        first = result["windows"][0]["dependency_first"]
+        self.assertEqual([e[0] for e in first], [2, 2, 0, 0, 1, 3, 4, 5, 5])
+        for metrics in result["totals"].values():
+            self.assertEqual(metrics["calls"], 180)
+            self.assertEqual(metrics["services"] + metrics["incomplete"], 20)
+        self.assertIsNone(result["strategy_score"])
+        self.assertFalse(result["auto_promote"])

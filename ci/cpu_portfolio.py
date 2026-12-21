@@ -25,9 +25,28 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
+def next_component(queue, pairs, events, remaining):
+    """Use only the pairing, pending work, and terminal results observed so far."""
+    completed = {e["group"] for e in events if e["success"] == GROUP_SIZE}
+    pending = {g for g, _ in queue}
+    candidates = set()
+    for index, pair in enumerate(pairs):
+        missing = set(pair) - completed
+        if missing and missing <= pending and len(missing) <= remaining:
+            if index == 0:
+                return next(item for item in queue if item[0] in missing)
+            candidates.update(missing)
+    # Preserve arrival and immediate-retry order among feasible ordinary jobs.
+    # If none can complete, an individual command can still earn tool credit.
+    return next((item for item in queue if item[0] in candidates), queue[0])
+
+
 def run_window(policy, window, shared, executor, invoke, clock, *, case=None):
     """Run until queue exhaustion or nine batches, including failed attempts."""
-    if policy not in (POLICIES if case is None else SCHEDULES):
+    allowed = POLICIES if case is None else SCHEDULES
+    if case is not None and window == "dependency":
+        allowed = ("retry_first", "dependency_first")
+    if policy not in allowed:
         raise ValueError("unregistered schedule")
     producer, (version, checkpoint, rows, tokens) = shared
     protected = (PROTECTED,) if case is None else case["protected"]
@@ -40,7 +59,11 @@ def run_window(policy, window, shared, executor, invoke, clock, *, case=None):
     slot = ToolSlot(executor, clock)
     events = []
     while queue and len(events) < MAX_BATCHES:
-        group, attempt = queue.popleft()
+        if policy == "dependency_first":
+            group, attempt = next_component(queue, case["services"], events, MAX_BATCHES - len(events))
+            queue.remove((group, attempt))
+        else:
+            group, attempt = queue.popleft()
         cut = slice(group * GROUP_SIZE, (group + 1) * GROUP_SIZE)
         batch = (version, checkpoint, rows[cut], tokens[cut])
         delayed = (group, attempt) in faults
@@ -78,7 +101,7 @@ def run_window(policy, window, shared, executor, invoke, clock, *, case=None):
             )
         )
         if status == "expired" and attempt == 1:
-            immediate = policy == "retry_first" or (
+            immediate = policy in ("retry_first", "dependency_first") or (
                 policy == "protected_first" and group in protected
             )
             enqueue = queue.appendleft if immediate else queue.append
@@ -247,7 +270,7 @@ def service_case(dataset):
 
     groups = rank("components", GROUPS)
     pairs = [groups[i:i + 2] for i in range(0, GROUPS, 2)]
-    slow = rank("delays", GROUPS)[:dataset - 8]
+    slow = rank("delays", GROUPS)[:2 + (dataset - 10) % 4]
     return dict(dataset=dataset, services=pairs, protected=pairs[0],
                 faults=[(g, 1) for g in slow] + [(slow[0], 2)], order=rank("rows", 32))
 
@@ -258,28 +281,31 @@ def service_score(events, pairs):
     return [int(set(pair) <= done) for pair in pairs]
 
 
-def evaluate_services(shared, executor, invoke, clock):
+def evaluate_services(shared, executor, invoke, clock, *, dependency=False):
     producer, (version, checkpoint, rows, tokens) = shared
     if len(rows) != 32 or len(tokens) != 32 or len({tuple(r) for r in rows}) != 32:
         raise ValueError("invalid service inputs")
-    cases = [service_case(i) for i in range(10, 14)]
-    manifest = dict(schema="cpu-service/v1", seed=SERVICE_SEED, cases=cases,
+    tables = range(13, 18) if dependency else range(10, 14)
+    arms = ("retry_first", "dependency_first") if dependency else SCHEDULES
+    label = "dependency" if dependency else "service"
+    cases = [service_case(i) for i in tables]
+    manifest = dict(schema=f"cpu-{label}/v1", seed=SERVICE_SEED, cases=cases,
                     workload=digest(shared), producer=producer, executor=executor,
-                    version=version, checkpoint=checkpoint, harness=VERSION, policies=SCHEDULES,
+                    version=version, checkpoint=checkpoint, harness=VERSION, policies=arms,
                     call_limit=36, retry_limit=1, timeout_ms=10000, fault_timeout_ms=10,
                     stop="queue_empty_or_batch_limit", guard="first_pair_and_total_per_window")
     frozen = digest(manifest)
     keys = ("calls", "expired", "retried", "unattempted", "success", "unmet")
     totals = {p: dict.fromkeys(keys + ("services", "protected_services", "incomplete"), 0)
-              for p in SCHEDULES}
+              for p in arms}
     windows, losses = [], []
     for case in cases:
         table = case["dataset"]
         order = case["order"]
         work = producer, (version, checkpoint, [rows[i] for i in order], [tokens[i] for i in order])
         window, scores = {}, {}
-        for policy in (SCHEDULES if table % 2 == 0 else reversed(SCHEDULES)):
-            result = run_window(policy, "service", work, executor, invoke, clock, case=case)
+        for policy in (arms if table % 2 == 0 else reversed(arms)):
+            result = run_window(policy, label, work, executor, invoke, clock, case=case)
             if (digest(manifest) != frozen or digest(shared) != manifest["workload"]
                     or result["calls"] != manifest["call_limit"]):
                 raise ValueError("changed service inputs or budget")
@@ -292,7 +318,7 @@ def evaluate_services(shared, executor, invoke, clock):
             cost["incomplete"] += len(case["services"]) - sum(scores[policy])
             window[policy] = [[e["group"], e["attempt"], e["success"], e["elapsed_ns"],
                                e["wait_expired"]] for e in result["events"]]
-        old, new = (scores[p] for p in SCHEDULES)
+        old, new = (scores[p] for p in arms)
         if sum(new) < sum(old) or new[0] < old[0]:
             losses.append(table)
         windows.append(window)

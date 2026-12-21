@@ -75,6 +75,11 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
         for name, total in services["totals"].items():
             print(name, total, file=out)
         print("\nService recommendation", services["recommendation"], file=out)
+        trial = seq["dependencies"]
+        print("\nDependency scheduling, one regression and four new tables\n", file=out)
+        for name, total in trial["totals"].items():
+            print(name, total, file=out)
+        print("Regressions", trial["regressions"], trial["recommendation"], file=out)
         priority = seq["priority"]
         print("\nHeld-out synthetic tables, separate priority trial\n", file=out)
         print("|Policy|Calls|Expired|Retries|Succeeded|Protected|", file=out)

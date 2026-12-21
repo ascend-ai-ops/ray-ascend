@@ -372,3 +372,19 @@ The Ray tool actor operates on fresh operands. Service grouping and fault
 patterns change while the model, held commands and Harness remain fixed.
 This evaluates scheduling with compound completion criteria. It does not
 establish model generalization, customer performance or independent review.
+
+### Dependency-aware dispatch
+
+Retain the rejected protected-first trial. For a separate comparison against
+retry-first, freeze the prior regression on table 13 and four new tables 14
+through 17 with two to five initial timeouts. Each arm receives nine dispatches
+per table with at most one retry per group. The selection function sees only
+pending work, prior results, service pairs and remaining slots. Prefer the
+protected pair when all its missing groups are pending and fit. Otherwise keep
+arrival and immediate retry order among viable ordinary pairs. If none can
+finish, use remaining capacity for individual command credit only.
+
+Report the known counterexample separately from the new windows. Reject on
+any per-window loss in total services or protected services. Command credit
+cannot override that guard. Both trials reuse the frozen model output and
+exercise actual Ray tool calls on one host. Neither grants strategic credit.

@@ -558,6 +558,9 @@ def train_sequence(learners, rollout, harness, slot):
 
     portfolio = compare((producer, held), executor, invoke, time.monotonic_ns)
     services = evaluate_services((producer, held), executor, invoke, time.monotonic_ns)
+    dependencies = evaluate_services(
+        (producer, held), executor, invoke, time.monotonic_ns, dependency=True,
+    )
     priority = evaluate_priority((producer, held), executor, invoke, time.monotonic_ns)
     assert ray.get(learner.sequence_checkpoint.remote())[:2] == held[:2]
     assert sum(calls.values()) == STEPS * COPIES * len(prompts(False))
@@ -566,6 +569,7 @@ def train_sequence(learners, rollout, harness, slot):
         "portfolio": portfolio,
         "priority": priority,
         "services": services,
+        "dependencies": dependencies,
         "direct_control": control,
         "publication": boundary,
         "resume": resume,
