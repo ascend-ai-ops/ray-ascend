@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from cpu_harness import execute
 from cpu_lease import ToolSlot
-from cpu_tenants import ScopedTools, accept, grants
+from cpu_tenants import Admission, ScopedTools, accept, grants
 from test_cpu_portfolio import workload
 
 
@@ -53,3 +53,43 @@ class TenantTests(unittest.TestCase):
         e = accept(slot, self.red, ("worker", ticket, trace, 0, now[0]))
         self.assertEqual((e["success"], e["status"]), (0, "expired"))
         self.assertEqual(slot.issue("red/0", 10000)[1], 2)
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_pause_during_timeout_drains_before_retry(self):
+        clock = [0]
+        slot = ToolSlot("h", lambda: clock[0])
+        gate = Admission(slot)
+        task = "red/0"
+        ticket = gate.issue(task, 10)
+        clock[0] = 20_000_000
+        self.assertEqual(gate.command(1, "pause"), "pause")
+        self.assertEqual(gate.state, "draining")
+        self.assertEqual(gate.command(1, "pause"), "duplicate")
+        self.assertEqual(gate.command(2, "resume"), "blocked")
+        with self.assertRaises(PermissionError):
+            gate.issue("red/1", 10)
+        with self.assertRaises(ValueError):
+            slot.finish(ticket, "other", 4)
+        self.assertEqual(gate.state, "draining")
+        self.assertEqual(slot.finish(ticket, "h", 4), "expired")
+        self.assertEqual(gate.state, "paused")
+        with self.assertRaises(PermissionError):
+            gate.issue(task, 10)
+        self.assertEqual(gate.command(2, "resume"), "resume")
+        self.assertEqual(gate.command(1, "pause"), "stale")
+        self.assertEqual(gate.command(2, "resume"), "duplicate")
+        self.assertEqual(gate.issue(task, 10)[1], 2)
+
+    def test_management_order(self):
+        gate = Admission(ToolSlot("actor"))
+        for epoch in (0, -1, True, 2.0):
+            with self.assertRaises(ValueError):
+                gate.command(epoch, "pause")
+        self.assertEqual(gate.command(2, "pause"), "gap")
+        self.assertEqual(gate.command(1, "resume"), "blocked")
+        self.assertEqual(gate.command(1, "pause"), "pause")
+        self.assertEqual(gate.command(1, "resume"), "conflict")
+        self.assertEqual(gate.state, "paused")
+        self.assertEqual(gate.command(2, "resume"), "resume")
+        self.assertEqual(gate.state, "open")

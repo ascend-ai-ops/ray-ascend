@@ -30,6 +30,60 @@ def grants(shared, tenant):
     return result
 
 
+class Admission:
+    """Driver-local tenant control. Actors receive no management handles."""
+
+    def __init__(self, slot):
+        self.slot = slot
+        self.epoch = 0
+        self.paused = False
+        self.audit = []
+
+    @property
+    def state(self):
+        if not self.paused:
+            return "open"
+        return "draining" if self.slot.active is not None else "paused"
+
+    def record(self, result):
+        self.audit.append([self.epoch, self.state, result, len(self.slot.events)])
+        return result
+
+    def command(self, epoch, action):
+        if type(epoch) is not int or epoch < 1 or action not in ("pause", "resume"):
+            raise ValueError("invalid control message")
+        if epoch < self.epoch:
+            return self.record("stale")
+        if epoch == self.epoch:
+            return self.record("duplicate" if self.paused == (action == "pause") else "conflict")
+        if epoch != self.epoch + 1:
+            return self.record("gap")
+        if action == "resume" and self.state != "paused":
+            return self.record("blocked")
+        if action == "pause" and self.paused:
+            return self.record("blocked")
+        self.epoch = epoch
+        self.paused = action == "pause"
+        return self.record(action)
+
+    def issue(self, task, timeout):
+        if self.paused:
+            self.record("refused")
+            raise PermissionError("tenant intake paused")
+        return self.slot.issue(task, timeout)
+
+
+def verify_refusal(gate, task):
+    before = gate.slot.active
+    try:
+        gate.issue(task, 10000)
+    except PermissionError:
+        if gate.slot.active != before:
+            raise RuntimeError("refusal changed live lease")
+    else:
+        raise RuntimeError("paused tenant admitted work")
+
+
 class ScopedTools:
     """Receive only one tenant's approved work and one-use attempt keys."""
 
@@ -76,9 +130,10 @@ def accept(slot, ledger, receipt):
 
 def exercise(ray, actors, slots, ledgers):
     events = {t: [] for t in TENANTS}
+    gates = {t: Admission(slots[t]) for t in TENANTS}
 
     def launch(tenant, group, timeout=10000):
-        ticket = slots[tenant].issue(f"{tenant}/{group}", timeout)
+        ticket = gates[tenant].issue(f"{tenant}/{group}", timeout)
         key = ledgers[tenant][ticket[:2]][0]
         return actors[tenant].invoke.remote(ticket, key)
 
@@ -101,6 +156,11 @@ def exercise(ray, actors, slots, ledgers):
         ready, _ = ray.wait([late], timeout=0.1)
         if ready or slots[slow].remaining() != 0:
             raise ValueError("expected an outstanding expired lease")
+        gate = gates[slow]
+        requests = [(1, "pause"), (1, "pause"), (2, "resume")]
+        if [gate.command(*msg) for msg in requests] != ["pause", "duplicate", "blocked"]:
+            raise RuntimeError("unsafe drain transition")
+        verify_refusal(gate, f"{slow}/{group + 1}")
         other = receive(fast, launch(fast, group))
         try:
             accept(slots[slow], ledgers[slow], other)
@@ -114,12 +174,18 @@ def exercise(ray, actors, slots, ledgers):
         start, end = original[-2:]
         if not all(start <= e["start"] < e["end"] <= end for e in events[fast][-2:]):
             raise ValueError("peer did not finish both groups during slow call")
+        if gate.state != "paused":
+            raise RuntimeError("pause lost after draining")
+        verify_refusal(gate, f"{slow}/{group}")
         replay_key = ledgers[slow][original[1][:2]][0]
         if ray.get(actors[slow].invoke.remote(original[1], replay_key), timeout=10) is not None:
             raise ValueError("expired key reused")
+        requests = [(2, "resume"), (2, "resume"), (1, "pause")]
+        if [gate.command(*msg) for msg in requests] != ["resume", "duplicate", "stale"]:
+            raise RuntimeError("unsafe resume transition")
         receive(slow, launch(slow, group))
         receive(slow, launch(slow, group + 1))
-    return events
+    return events, {t: gates[t].audit for t in TENANTS}
 
 
 def run(shared, node):
@@ -136,7 +202,7 @@ def run(shared, node):
         if len({v[0] for v in ids.values()}) != 2 or any(v[1] != node for v in ids.values()):
             raise ValueError("unexpected tenant placement")
         slots = {t: ToolSlot(ids[t][0]) for t in TENANTS}
-        events = exercise(ray, actors, slots, ledgers)
+        events, audit = exercise(ray, actors, slots, ledgers)
         if any(slot.active is not None for slot in slots.values()):
             raise RuntimeError("unresolved tenant lease")
     finally:
@@ -148,6 +214,7 @@ def run(shared, node):
             raise RuntimeError("tenant capacity still reserved")
         time.sleep(0.2)
     return {
+        "admission": {"schema": "cpu-drain/v1", "audit": audit},
         "schema": "cpu-tenants/v1", "workload": digest(shared), "node": node,
         "actors": {t: ids[t][0] for t in TENANTS}, "events": events,
         "cross_key_denials": 2, "cross_receipt_denials": 2, "replay_denials": 2,

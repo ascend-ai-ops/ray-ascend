@@ -245,3 +245,17 @@ Charge 40 separate tool calls, including eight expired commands. This checks
 application-level routing and progress under injected delays. The actors
 share a container. It tests neither hostile tenant isolation nor CPU fairness.
 No new model prompts, hardware claims or strategic reward result from this test.
+
+### Tenant pause and drain
+
+The synthetic driver owns the admission gate for each tenant. Pause the slow
+tenant while its first call has expired but its lease is still active. Reject
+new work, a premature resume and a retry before explicit recovery. A matching
+terminal receipt moves the gate from draining to paused. Resume with the next
+control epoch, ignore a repeated resume and a stale pause, and charge the retry
+against the original per-task attempt limit. The other tenant must finish
+both groups during the drain interval. The audit records only control epochs,
+states, outcomes and the count of terminal receipts.
+
+Control state is local to this test driver. These simulated actions do not
+operate on repository pause markers, external schedulers or customer resources.
