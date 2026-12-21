@@ -91,9 +91,40 @@ def verify_refusal(gate, task):
 class ScopedTools:
     """Receive only one tenant's approved work and one-use attempt keys."""
 
-    def __init__(self, ledger):
+    def __init__(self, ledger, recovery_key):
+        if not isinstance(recovery_key, str) or not recovery_key:
+            raise ValueError("missing recovery authority")
         self.ledger = ledger
         self.pending = list(ledger)
+        self.recovery_key = recovery_key
+        self.fences = {}
+        self.starts = {}
+        self.results = {}
+
+    @staticmethod
+    def valid(ticket):
+        return (type(ticket) is tuple and len(ticket) == 3 and type(ticket[0]) is str
+                and type(ticket[1]) is int and type(ticket[2]) is str and bool(ticket[2]))
+
+    def reconcile(self, ticket, recovery_key):
+        """Serial actor mailbox orders this check against late deliveries."""
+        unknown = ("unknown", None, None)
+        if (recovery_key != self.recovery_key or not self.valid(ticket)
+                or ticket[1] != 2):
+            return unknown
+        item = ticket[:2]
+        if ticket in self.results:
+            return "completed", self.results[ticket], self.starts[item]
+        if item in self.starts or not self.pending or self.pending[0] != item:
+            return unknown
+        # Rotate authority before saying 'not executed'. Repeat queries for
+        # the same ticket recover the same replacement, never another grant.
+        if item not in self.fences:
+            self.fences[item] = (ticket, uuid4().hex)
+        owner, replacement = self.fences[item]
+        if ticket != owner:
+            return unknown
+        return "fenced", replacement, 0
 
     def identity(self):
         import ray
@@ -102,19 +133,26 @@ class ScopedTools:
         return ctx.get_actor_id(), ctx.get_node_id()
 
     def invoke(self, ticket, key):
-        if (type(ticket) is not tuple or len(ticket) != 3
-                or type(ticket[1]) is not int or not isinstance(ticket[2], str)
-                or not ticket[2]):
+        if not self.valid(ticket):
             return None
         item = ticket[:2]
-        if not self.pending or self.pending[0] != item or self.ledger[item][0] != key:
+        if not self.pending or self.pending[0] != item:
+            return None
+        if item in self.fences:
+            if self.fences[item] != (ticket, key):
+                return None
+        elif self.ledger[item][0] != key:
             return None
         self.pending.pop(0)
+        self.starts[item] = self.starts.get(item, 0) + 1
         _, _, table, batch, delay = self.ledger[item]
         start = time.monotonic_ns()
         trace = execute(batch, table)
         time.sleep(delay / 1000)
-        return self.identity()[0], ticket, trace, start, time.monotonic_ns()
+        receipt = self.identity()[0], ticket, trace, start, time.monotonic_ns()
+        if ticket[1] == 2:
+            self.results[ticket] = receipt
+        return receipt
 
 
 def accept(slot, ledger, receipt):
@@ -163,7 +201,50 @@ def authorize_retry(tenant, gate, receive_late, peer):
                          terminal=closed, claims=claims, replay=replay, final=final)
 
 
-def exercise(ray, actors, slots, ledgers):
+def recover_delivery(ray, actor, ticket, key, authority, foreign, drop_request):
+    """Inject a lost request or result without minting another lease."""
+    def lookup(token):
+        return ray.get(actor.reconcile.remote(ticket, token), timeout=10)
+
+    if not drop_request:
+        ref = actor.invoke.remote(ticket, key)
+        ready, _ = ray.wait([ref], timeout=10)
+        if not ready:
+            raise RuntimeError("retry not settled")
+        # Deliberately discard the reference without reading the reply.
+        del ref, ready
+    denied = lookup(foreign)
+    if denied != ("unknown", None, None):
+        raise RuntimeError("foreign recovery access")
+    state, value, before = lookup(authority)
+    if state == "fenced":
+        if not drop_request or before != 0 or not value or value == key:
+            raise RuntimeError("unsafe retry fence")
+        if lookup(authority) != (state, value, before):
+            raise RuntimeError("replacement key changed on repeated query")
+        stale = ray.get(actor.invoke.remote(ticket, key), timeout=10)
+        if stale is not None:
+            raise RuntimeError("delayed request crossed fence")
+        receipt = ray.get(actor.invoke.remote(ticket, value), timeout=10)
+    elif state == "completed":
+        if drop_request or before != 1:
+            raise RuntimeError("unexpected execution")
+        receipt = value
+        if ray.get(actor.invoke.remote(ticket, key), timeout=10) is not None:
+            raise RuntimeError("duplicate execution")
+    else:
+        raise RuntimeError("unresolved retry delivery")
+    status, cached, starts = lookup(authority)
+    if status != "completed" or starts != 1 or receipt is None or digest(cached) != digest(receipt):
+        raise RuntimeError("missing unique terminal result")
+    audit = dict(task=ticket[0], attempt=ticket[1], fault="request" if drop_request else "reply",
+                 foreign=denied[0], observed=state, starts=[before, starts], terminal=status,
+                 old_key="denied")
+    return receipt, audit
+
+
+def exercise(ray, actors, slots, ledgers, authorities):
+    delivery = {}
     events = {t: [] for t in TENANTS}
     recovery = {}
     gates = {t: Admission(slots[t]) for t in TENANTS}
@@ -219,9 +300,14 @@ def exercise(ray, actors, slots, ledgers):
         requests = [(2, "resume"), (2, "resume"), (1, "pause")]
         if [gate.command(*msg) for msg in requests] != ["resume", "duplicate", "stale"]:
             raise RuntimeError("unsafe resume transition")
-        receive(slow, launch(slow, group))
+        ticket = gate.issue(f"{slow}/{group}", 10000)
+        key = ledgers[slow][ticket[:2]][0]
+        receipt, delivery[slow] = recover_delivery(
+            ray, actors[slow], ticket, key, authorities[slow], authorities[fast], wave == 0,
+        )
+        events[slow].append(accept(slots[slow], ledgers[slow], receipt))
         receive(slow, launch(slow, group + 1))
-    return events, {t: gates[t].audit for t in TENANTS}, recovery
+    return events, {t: gates[t].audit for t in TENANTS}, recovery, delivery
 
 
 def run(shared, node):
@@ -230,15 +316,16 @@ def run(shared, node):
     kind = ray.remote(num_cpus=0, resources={"harness": 0.5},
                       max_restarts=0, max_task_retries=0)(ScopedTools)
     actors = {}
+    authorities = {t: uuid4().hex for t in TENANTS}
     ledgers = {t: grants(shared, t) for t in TENANTS}
     try:
         for t in TENANTS:
-            actors[t] = kind.remote(ledgers[t])
+            actors[t] = kind.remote(ledgers[t], authorities[t])
         ids = {t: ray.get(a.identity.remote(), timeout=45) for t, a in actors.items()}
         if len({v[0] for v in ids.values()}) != 2 or any(v[1] != node for v in ids.values()):
             raise ValueError("unexpected tenant placement")
         slots = {t: ToolSlot(ids[t][0]) for t in TENANTS}
-        events, audit, recovery = exercise(ray, actors, slots, ledgers)
+        events, audit, recovery, delivery = exercise(ray, actors, slots, ledgers, authorities)
         if any(slot.active is not None for slot in slots.values()):
             raise RuntimeError("unresolved tenant lease")
     finally:
@@ -250,6 +337,7 @@ def run(shared, node):
             raise RuntimeError("tenant capacity still reserved")
         time.sleep(0.2)
     return {
+        "delivery": {"schema": "cpu-delivery/v1", "audit": delivery},
         "recovery": {"schema": "cpu-restart/v1", "audit": recovery},
         "admission": {"schema": "cpu-drain/v1", "audit": audit},
         "schema": "cpu-tenants/v1", "workload": digest(shared), "node": node,

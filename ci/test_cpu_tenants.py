@@ -16,7 +16,7 @@ class TenantTests(unittest.TestCase):
     def setUp(self):
         self.red = grants(workload(), "red")
         self.blue = grants(workload(), "blue")
-        self.actor = ScopedTools(self.red)
+        self.actor = ScopedTools(self.red, "authority")
         self.ticket = ("red/0", 1, "first")
 
     def test_partition(self):
@@ -58,6 +58,48 @@ class TenantTests(unittest.TestCase):
         e = accept(slot, self.red, ("worker", ticket, trace, 0, now[0]))
         self.assertEqual((e["success"], e["status"]), (0, "expired"))
         self.assertEqual(slot.issue("red/0", 10000)[1], 2)
+
+    def retry(self):
+        self.actor.identity = lambda: ("worker", "node")
+        with patch("cpu_tenants.time.sleep"):
+            self.actor.invoke(self.ticket, self.red["red/0", 1][0])
+        return ("red/0", 2, "retry"), self.red["red/0", 2][0]
+
+    def test_lost_request_fences_delayed_execution(self):
+        ticket, key = self.retry()
+        lookup = self.actor.reconcile
+        self.assertEqual(lookup(ticket, "foreign"), ("unknown", None, None))
+        self.assertEqual(self.actor.fences, {})
+        state, replacement, count = lookup(ticket, "authority")
+        self.assertEqual((state, count), ("fenced", 0))
+        self.assertEqual(lookup(ticket, "authority")[1], replacement)
+        wrong = ("red/0", 2, "other")
+        self.assertEqual(lookup(wrong, "authority")[0], "unknown")
+        self.assertIsNone(self.actor.invoke(wrong, replacement))
+        self.assertIsNone(self.actor.invoke(ticket, key))
+        receipt = self.actor.invoke(ticket, replacement)
+        self.assertIsNone(self.actor.invoke(ticket, replacement))
+        self.assertEqual(lookup(ticket, "authority"), ("completed", receipt, 1))
+
+    def test_recover_reply_requires_exact_ticket_and_authority(self):
+        ticket, key = self.retry()
+        receipt = self.actor.invoke(ticket, key)
+        lookup = self.actor.reconcile
+        self.assertEqual(lookup(ticket, "authority"), ("completed", receipt, 1))
+        self.assertEqual(lookup(ticket, key), ("unknown", None, None))
+        for bad in (("red/0", 2, "other"), ("red/0", 2.0, "retry"),
+                    ("blue/0", 2, "retry"), self.ticket, ([], 2, "retry")):
+            self.assertEqual(lookup(bad, "authority"), ("unknown", None, None))
+        self.assertIsNone(self.actor.invoke(ticket, key))
+
+    def test_started_without_terminal_is_not_redispatched(self):
+        ticket, key = self.retry()
+        with patch("cpu_tenants.execute", side_effect=RuntimeError("unknown")):
+            with self.assertRaises(RuntimeError):
+                self.actor.invoke(ticket, key)
+        self.assertEqual(self.actor.reconcile(ticket, "authority"), ("unknown", None, None))
+        self.assertIsNone(self.actor.invoke(ticket, key))
+        self.assertFalse(self.actor.fences)
 
 
 class AdmissionTests(unittest.TestCase):

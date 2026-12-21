@@ -274,3 +274,20 @@ This tests one local controller restart per tenant. The Ray driver, object
 references, admission gates and actors survive throughout. A lost response
 after spending permission requires reconciliation. There is no guarantee of
 exactly-once external effects or recovery from host or driver failure.
+
+### Recovering a missing dispatch or a missing reply
+
+After a single retry permission has been spent, deliberately omit red's retry
+request and discard blue's completed reply. Each serial actor has a separate
+recovery capability. The driver reconciles the original ticket against the
+same actor before acknowledging the lease. For an unstarted attempt, the actor
+invalidates the old key before returning a replacement bound to the exact
+ticket. A delayed original request must fail. For completed work, fetch the
+cached receipt and verify the trace again without another execution. Each
+retry starts once. An unrelated capability, missing terminal evidence after
+start or unreachable actor cannot authorize another execution.
+
+Only synthetic, read-only tools run in this exercise. Actor-local records are
+volatile and scoped to the trial. The faults are injected at the driver, with
+no network partition, actor restart or external side effect. The report only
+retains decisions and counts. No new retries or strategic credit are added.
