@@ -228,3 +228,20 @@ correct commands, elapsed nanoseconds and whether the wait expired.
 Only the scheduler and tool workloads are new. The model emits the same 32
 held-out commands. No inference generalization claim, customer evidence,
 automatic promotion or strategy score follows from this synthetic exercise.
+
+## Shared-node tenant exercise
+
+After releasing the training Harness, reserve two half-slots on its Ray node.
+Each actor receives only its own 16 held-out commands and a one-use key for
+each authorized attempt. In two waves the tenants exchange slow and fast roles.
+While one 750 ms synthetic operation is still draining after its 10 ms deadline,
+the peer must complete two 40 ms groups. Compare monotonic actor timestamps
+on that same node. Verify each response, including late results, before
+closing its lease. Only then retry the slow group. Check wrong keys, mismatched
+receipts and replayed keys in both directions. Require full logical capacity
+to return before completing the trial.
+
+Charge 40 separate tool calls, including eight expired commands. This checks
+application-level routing and progress under injected delays. The actors
+share a container. It tests neither hostile tenant isolation nor CPU fairness.
+No new model prompts, hardware claims or strategic reward result from this test.

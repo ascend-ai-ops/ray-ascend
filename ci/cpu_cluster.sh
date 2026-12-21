@@ -61,6 +61,7 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
         tools = seq["harness"]
         print("\nVerified tool calls", sum(tools["train_calls"].values()), file=out)
         print("Held-out successes", tools["held_successes"], file=out)
+        print("\nConcurrent tool calls, including expired attempts", seq["tenants"]["calls"], file=out)
         trial = seq["portfolio"]
         print("\nPaired scheduling test with a separate tool budget\n", file=out)
         print("|Policy|Calls|Expired|Retries|Succeeded|Protected|", file=out)

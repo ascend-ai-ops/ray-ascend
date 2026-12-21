@@ -18,6 +18,7 @@ from cpu_lease import ToolSlot
 from cpu_portfolio import compare, evaluate_priority
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
+from cpu_tenants import run as run_tenants
 from cpu_trajectory import SCHEMA, consume, pack, receipt_digest
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
@@ -262,6 +263,12 @@ def verify_sequence(learner, rollout, workers):
             raise RuntimeError("tool capacity still reserved")
         time.sleep(0.2)
     result["harness"]["logical_slot_returned"] = True
+    shared = ray.get(rollout.held_commands.remote())
+    tenants = run_tenants(shared, node)
+    assert tenants["workload"] == result["portfolio"]["manifest"]["workload"]
+    assert tenants["calls"] == 40 and identity not in tenants["actors"].values()
+    assert ray.get(learner.sequence_checkpoint.remote())[:2] == shared[1][:2]
+    result["tenants"] = tenants
     return result
 
 

@@ -1,0 +1,55 @@
+import unittest
+from unittest.mock import patch
+
+from cpu_harness import execute
+from cpu_lease import ToolSlot
+from cpu_tenants import ScopedTools, accept, grants
+from test_cpu_portfolio import workload
+
+
+class TenantTests(unittest.TestCase):
+    def setUp(self):
+        self.red = grants(workload(), "red")
+        self.blue = grants(workload(), "blue")
+        self.actor = ScopedTools(self.red)
+        self.ticket = ("red/0", 1, "first")
+
+    def test_partition(self):
+        self.assertEqual(len(self.red), 5)
+        self.assertEqual(len(self.blue), 5)
+        red = {tuple(row) for grant in self.red.values() for row in grant[3][2]}
+        blue = {tuple(row) for grant in self.blue.values() for row in grant[3][2]}
+        self.assertFalse(red & blue)
+        self.assertEqual(len(red | blue), 32)
+        with self.assertRaises(ValueError):
+            grants(workload(), "unknown")
+
+    def test_foreign_or_out_of_order(self):
+        key = self.red["red/0", 1][0]
+        self.assertIsNone(self.actor.invoke(self.ticket, self.blue["blue/0", 1][0]))
+        self.assertIsNone(self.actor.invoke(("blue/0", 1, "x"), key))
+        self.assertIsNone(self.actor.invoke(("red/0", True, "x"), key))
+        self.assertIsNone(self.actor.invoke(("red/0", 2, "x"), self.red["red/0", 2][0]))
+        self.assertEqual(len(self.actor.pending), 5)
+
+    def test_single_use(self):
+        key = self.red["red/0", 1][0]
+        with patch.object(self.actor, "identity", return_value=("worker", "node")), \
+                patch("cpu_tenants.time.sleep"):
+            self.assertIsNotNone(self.actor.invoke(self.ticket, key))
+            self.assertIsNone(self.actor.invoke(self.ticket, key))
+
+    def test_late_work_cannot_be_credited_or_release_peer(self):
+        now = [0]
+        slot = ToolSlot("worker", lambda: now[0])
+        ticket = slot.issue("red/0", 10)
+        now[0] = 760_000_000
+        trace = execute(self.red["red/0", 1][3], 1)
+        with self.assertRaisesRegex(ValueError, "foreign"):
+            accept(slot, self.red, ("other", ticket, trace, 0, now[0]))
+        with self.assertRaisesRegex(ValueError, "duration"):
+            accept(slot, self.red, ("worker", ticket, trace, 0, 1))
+        self.assertEqual(slot.active, ticket)
+        e = accept(slot, self.red, ("worker", ticket, trace, 0, now[0]))
+        self.assertEqual((e["success"], e["status"]), (0, "expired"))
+        self.assertEqual(slot.issue("red/0", 10000)[1], 2)
