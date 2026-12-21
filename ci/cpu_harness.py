@@ -92,6 +92,21 @@ class ToolHarness:
             raise RuntimeError("monitor requires a fresh trial")
         self.monitor = QuotaMetrics(self.sandbox)
 
+    def monitor_reference(self):
+        if self.window is not None or self.monitor.errors:
+            raise RuntimeError("no settled reference")
+        return self.monitor.frames[-1][1:]
+
+    def peer_listener(self, host):
+        if host is not None:
+            from ipaddress import IPv4Address
+            from ray.util import get_node_ip_address
+
+            addr = IPv4Address(host)
+            if not addr.is_private or addr.is_loopback or host != get_node_ip_address():
+                raise ValueError("expected the isolated Ray worker address")
+        return self.monitor.listen(host)
+
     def stop_monitor(self):
         monitor, self.monitor = self.monitor, None
         return monitor.finish()

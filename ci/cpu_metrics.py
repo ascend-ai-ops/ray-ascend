@@ -40,7 +40,8 @@ def decode(text):
 
 class QuotaMetrics:
     def __init__(self, sandbox):
-        registry = CollectorRegistry()
+        self.registry = registry = CollectorRegistry()
+        self.peer = None
         gauge = Gauge(PREFIX + "active_leases", "Active serial sandbox leases", registry=registry)
         gauge.set_function(lambda: int(sandbox.active is not None))
         fields = [Counter(PREFIX + key, key.replace("_", " "), ("arm", "tenant"),
@@ -79,10 +80,31 @@ class QuotaMetrics:
         if code != 0:
             interrupted.inc()
 
+    def listen(self, host):
+        if host is None:
+            if self.peer is None:
+                raise RuntimeError("peer listener already stopped")
+            server, thread = self.peer
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            if thread.is_alive():
+                raise RuntimeError("peer listener did not stop")
+            self.peer = None
+            return None
+        if self.peer is not None:
+            raise RuntimeError("peer listener already active")
+        self.peer = start_http_server(0, addr=host, registry=self.registry)
+        return self.peer[0].server_port
+
     def finish(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+        try:
+            if self.peer is not None:
+                self.listen(None)
+        finally:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=2)
         if self.thread.is_alive() or self.errors:
             raise RuntimeError("incomplete Prometheus observation")
         return dict(schema="cpu-prometheus/v1", scope="worker-loopback", frames=self.frames,

@@ -17,6 +17,7 @@ from cpu_control import DirectControl, UpdateReceipt, WeightChannel, freeze_trai
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import compare, evaluate_priority, evaluate_services
+from cpu_peer import monitored_windows
 from cpu_quota import compare_quota
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
@@ -290,6 +291,8 @@ def verify_sequence(learners, rollout, workers):
         ray.get(learner.bind_harness.remote(identity))
         slot = ToolSlot(identity)
         result = train_sequence(learners, rollout, harness, slot)
+        assert result["peer_monitor"]["observer"] == workers[0]["node"]
+        assert result["peer_monitor"]["node"] == workers[1]["node"]
         learner = learners[-1]
         assert result['resume']['node'] == workers[0]['node']
         assert slot.active is None
@@ -570,15 +573,10 @@ def train_sequence(learners, rollout, harness, slot):
     dependencies = evaluate_services(
         (producer, held), executor, invoke, time.monotonic_ns, dependency=True,
     )
-    ray.get(harness.start_monitor.remote(), timeout=10)
-    try:
-        quota = compare_quota(
-            (producer, held), executor, invoke, time.monotonic_ns,
-            lambda *args: ray.get(harness.open_window.remote(*args), timeout=10),
-            lambda: ray.get(harness.close_window.remote(), timeout=10),
-        )
-    finally:
-        telemetry = ray.get(harness.stop_monitor.remote(), timeout=10)
+    def trial(start, finish):
+        return compare_quota((producer, held), executor, invoke, time.monotonic_ns, start, finish)
+
+    quota, telemetry, peer = monitored_windows(harness, executor, trial)
     frames = telemetry["frames"]
     assert len(frames) == 17 and [row[1] for row in frames] == [0] + [1, 0] * 8
     assert sum(row[0] for row in frames[-1][2]) == 256
@@ -597,6 +595,7 @@ def train_sequence(learners, rollout, harness, slot):
         "quota": quota,
         "sandbox": sandbox,
         "telemetry": telemetry,
+        "peer_monitor": peer,
         "direct_control": control,
         "publication": boundary,
         "resume": resume,

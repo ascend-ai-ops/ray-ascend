@@ -27,7 +27,7 @@ docker exec "$head" ray start --head --port=6379 --node-ip-address="$leader_ip" 
   --include-dashboard=false --resources='{"learner":1}' "${common[@]}"
 docker exec "$worker" ray start --address="$leader_ip:6379" \
   --node-ip-address="$(ip_of "$worker")" --resources='{"rollout":1,"harness":1}' "${common[@]}"
-docker exec "$head" python -u cpu_cluster.py | tee cpu-run.log
+docker exec -e CPU_TRIAL_WORKER_IP="$(ip_of "$worker")" "$head" python -u cpu_cluster.py | tee cpu-run.log
 python3 - <<'PY'
 import json
 import os
@@ -51,6 +51,9 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             row = seq[stage]
             matched = f"{row['exact_matches']}/{seq['held_out']}"
             print(f"|{stage}|{matched}|{row['expected_reward']:.4f}|", file=out)
+        peer = seq["peer_monitor"]
+        print("Head-to-worker scrape decisions across eight quota windows:", file=out)
+        print(" → ".join(peer["decisions"]), file=out)
         probe = seq["batching"]
         print("\nGreedy CPU decoding, 32 identical prompts per pass. Actor wall time only.", file=out)
         print("Warmups excluded. Repeated timings are diagnostics, not a speedup claim.\n", file=out)
