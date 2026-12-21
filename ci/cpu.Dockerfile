@@ -2,7 +2,7 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
     RAY_USAGE_STATS_ENABLED=0 OPENBLAS_NUM_THREADS=1
 WORKDIR /work
-RUN pip install --no-cache-dir "ray==2.56.0" "numpy==2.2.6" && \
+RUN pip install --no-cache-dir "ray==2.56.0" "numpy==2.2.6" "prometheus-client==0.22.1" && \
     pip install --no-cache-dir "torch==2.7.1+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
 COPY ray_ascend ray_ascend
 COPY tests/__init__.py tests/test_capabilities.py tests/test_actor_survey.py tests/test_site_plan.py tests/
@@ -10,7 +10,7 @@ COPY ci/cpu_cluster.py ci/cpu_sequence.py ci/test_cpu_sequence.py .
 COPY ci/cpu_sandbox.py ci/cpu_harness.py ci/test_cpu_harness.py .
 COPY ci/cpu_lease.py ci/test_cpu_lease.py .
 COPY ci/cpu_shadow.py ci/test_cpu_shadow.py .
-COPY ci/cpu_quota.py ci/test_cpu_quota.py .
+COPY ci/cpu_metrics.py ci/cpu_quota.py ci/test_cpu_quota.py .
 COPY ci/cpu_portfolio.py ci/test_cpu_portfolio.py .
 COPY ci/cpu_trajectory.py ci/test_cpu_trajectory.py .
 COPY ci/cpu_control.py ci/test_cpu_control.py .

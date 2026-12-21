@@ -27,7 +27,7 @@ class ProcessSandbox:
                 child.kill()
                 child.wait(timeout=2)
 
-    def run(self, ticket, batch, table, delay, charge):
+    def run(self, ticket, batch, table, delay, charge, probe=None):
         if self.active is not None:
             raise RuntimeError("sandbox lease still held")
         nonce = uuid4().hex
@@ -48,6 +48,8 @@ class ProcessSandbox:
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
                 ) as child:
                     try:
+                        if probe:
+                            probe()
                         # Wait for the worker to flush its result before injecting
                         # an interruption during the post-execution hold.
                         if not select([child.stdout], [], [], 5)[0]:

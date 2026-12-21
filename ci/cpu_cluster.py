@@ -562,11 +562,18 @@ def train_sequence(learners, rollout, harness, slot):
     dependencies = evaluate_services(
         (producer, held), executor, invoke, time.monotonic_ns, dependency=True,
     )
-    quota = compare_quota(
-        (producer, held), executor, invoke, time.monotonic_ns,
-        lambda *args: ray.get(harness.open_window.remote(*args), timeout=10),
-        lambda: ray.get(harness.close_window.remote(), timeout=10),
-    )
+    ray.get(harness.start_monitor.remote(), timeout=10)
+    try:
+        quota = compare_quota(
+            (producer, held), executor, invoke, time.monotonic_ns,
+            lambda *args: ray.get(harness.open_window.remote(*args), timeout=10),
+            lambda: ray.get(harness.close_window.remote(), timeout=10),
+        )
+    finally:
+        telemetry = ray.get(harness.stop_monitor.remote(), timeout=10)
+    frames = telemetry["frames"]
+    assert len(frames) == 17 and [row[1] for row in frames] == [0] + [1, 0] * 8
+    assert sum(row[0] for row in frames[-1][2]) == 256
     sandbox = ray.get(harness.sandbox_report.remote(), timeout=10)
     assert sandbox["active"] == 0 and len(sandbox["leases"]) == 64
     assert sum(row[5] for row in sandbox["leases"]) == 256
@@ -581,6 +588,7 @@ def train_sequence(learners, rollout, harness, slot):
         "dependencies": dependencies,
         "quota": quota,
         "sandbox": sandbox,
+        "telemetry": telemetry,
         "direct_control": control,
         "publication": boundary,
         "resume": resume,

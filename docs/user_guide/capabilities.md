@@ -425,3 +425,18 @@ commands enter the comparison. A missing result does not authorize a retry.
 This is a lifecycle test for a local process backend, not a security boundary
 for hostile programs. It neither creates VMs nor provisions per-tenant
 containers. Host failure and arbitrary tool execution are outside its scope.
+
+### CPU quota telemetry
+
+The synthetic Harness actor exposes a dedicated Prometheus registry on an ephemeral
+worker loopback port only during the quota trial. A local HTTP probe reads /metrics
+at startup, after the first process starts in each window, and after each window
+drains. The active gauge tracks leases, not live processes. The four counters
+track charged and retry commands, reclaimed and interrupted leases by fixed arm
+and synthetic tenant. Retries are included in charges. No task IDs, prompts,
+model IDs or device identifiers are labels. Probe time is included in lease time.
+Missing observations invalidate the evidence. Counters do not authorize changes.
+
+This tests the Python exporter and HTTP pull path. It does not install a Prometheus
+server, Grafana, NPU exporter or tenant access controls. The worker closes the
+listener before leaving the experiment. No Docker port is published.

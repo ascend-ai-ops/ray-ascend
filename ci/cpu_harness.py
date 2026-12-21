@@ -83,6 +83,18 @@ class ToolHarness:
         self.producer = producer
         self.window = None
         self.closed = set()
+        self.monitor = None
+
+    def start_monitor(self):
+        from cpu_metrics import QuotaMetrics
+
+        if self.monitor or self.closed or self.window:
+            raise RuntimeError("monitor requires a fresh trial")
+        self.monitor = QuotaMetrics(self.sandbox)
+
+    def stop_monitor(self):
+        monitor, self.monitor = self.monitor, None
+        return monitor.finish()
 
     def open_window(self, table, arm, assignments, hashes):
         if (self.window is not None or (table, arm) in self.closed
@@ -102,6 +114,8 @@ class ToolHarness:
     def close_window(self):
         if self.window is None:
             raise ValueError("inactive window")
+        if self.monitor:
+            self.monitor.scrape()
         self.closed.add(self.window)
         self.window = None
         return self.used.copy(), self.retries.copy()
@@ -153,7 +167,15 @@ class ToolHarness:
             if len(batch[2]) != 4:
                 raise PermissionError("quota dispatch requires four commands")
             charge = self.charge(dataset, ticket, batch)
-            trace = self.sandbox.run(ticket, batch, dataset, delay, charge)
+            probe = None
+            if self.monitor:
+                pair = (self.window[1], self.permits[ticket[0]])
+                self.monitor.debit(pair, ticket[1])
+                if sum(self.used.values()) == 1:
+                    probe = self.monitor.scrape
+            trace = self.sandbox.run(ticket, batch, dataset, delay, charge, probe)
+            if self.monitor:
+                self.monitor.reclaimed(pair, self.sandbox.journal[-1][4])
             verify(batch, trace, batch[2], dataset)
             if delay:
                 self.late.add(ticket[0])

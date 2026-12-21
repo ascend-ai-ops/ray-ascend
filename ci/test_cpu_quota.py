@@ -66,8 +66,17 @@ class QuotaTests(unittest.TestCase):
             now[0] += 100_000_000 if delayed else 1_000_000
             return slot.finish(ticket, "h", 4), receipt
 
-        report = compare_quota(workload(), "h", invoke, lambda: now[0],
-                               self.actor.open_window, self.actor.close_window)
+        self.actor.start_monitor()
+        try:
+            report = compare_quota(workload(), "h", invoke, lambda: now[0],
+                                   self.actor.open_window, self.actor.close_window)
+        finally:
+            evidence = self.actor.stop_monitor()
+        frames = evidence["frames"]
+        self.assertEqual([f[1] for f in frames], [0] + [1, 0] * 8)
+        self.assertEqual(frames[0][2], [[0] * 4] * 4)
+        self.assertEqual(frames[-1][2], [[64, 12, 16, 8], [64, 16, 16, 5]] * 2)
+        self.assertTrue(all(a[0] < b[0] for a, b in zip(frames, frames[1:])))
         leases = self.actor.sandbox_report()["leases"]
         self.assertEqual(len(leases), 64)
         self.assertEqual(sum(row[4] == -15 for row in leases), 26)
@@ -83,3 +92,21 @@ class QuotaTests(unittest.TestCase):
         self.assertIsNone(report["strategy_score"])
         self.assertEqual(report["losses"], [])
         self.assertEqual(report["recommendation"], "retest")
+
+    def test_metrics_loss_invalidates_evidence_and_closes_listener(self):
+        self.actor.start_monitor()
+        observer = self.actor.monitor
+        with patch("cpu_metrics.HTTPConnection.request", side_effect=TimeoutError):
+            observer.scrape()
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            self.actor.stop_monitor()
+        self.assertFalse(observer.thread.is_alive())
+        self.assertEqual(observer.server.fileno(), -1)
+
+    def test_metrics_reject_incomplete_or_duplicate_sample(self):
+        from cpu_metrics import decode
+
+        sample = "ascend_ops_quota_active_leases 0\n"
+        for invalid in (sample, sample * 2, "ascend_ops_quota_active_leases NaN\n"):
+            with self.assertRaises(ValueError):
+                decode(invalid)
