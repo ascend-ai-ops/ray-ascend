@@ -24,7 +24,7 @@ def _check(prompt, command):
 
 
 def table_version(dataset):
-    if type(dataset) is not int or not (0 <= dataset <= 8 or 10 <= dataset <= 17):
+    if type(dataset) is not int or not (0 <= dataset <= 8 or 10 <= dataset <= 21):
         raise ValueError("unknown synthetic table")
     return VERSION if dataset == 0 else f"{VERSION}/holdout-{dataset}"
 
@@ -78,6 +78,53 @@ class ToolHarness:
 
     def __init__(self, producer):
         self.producer = producer
+        self.window = None
+        self.closed = set()
+
+    def open_window(self, table, arm, assignments, hashes):
+        if (self.window is not None or (table, arm) in self.closed
+                or type(table) is not int or table not in range(18, 22)
+                or arm not in ("burst", "alternate")
+                or len(hashes) != 8 or sorted(assignments) != ["blue"] * 4 + ["red"] * 4):
+            raise ValueError("invalid quota window")
+        self.window = table, arm
+        self.used = {"red": 0, "blue": 0}
+        self.retries = {"red": 0, "blue": 0}
+        self.permits = {f"holdout-{table}/{arm}/{tenant}/{group}": tenant
+                        for group, tenant in enumerate(assignments)}
+        self.hashes = dict(zip(self.permits, hashes))
+        self.late = set()
+        self.seen = set()
+
+    def close_window(self):
+        if self.window is None:
+            raise ValueError("inactive window")
+        self.closed.add(self.window)
+        self.window = None
+        return self.used.copy(), self.retries.copy()
+
+    def charge(self, table, ticket, delay, batch):
+        from cpu_portfolio import digest
+
+        task, attempt, _ = ticket
+        if (not self.window or self.window[0] != table or task not in self.permits
+                or type(attempt) is not int or attempt not in (1, 2)):
+            raise PermissionError("unassigned quota group")
+        if digest(batch) != self.hashes[task]:
+            raise PermissionError("unassigned quota inputs")
+        tenant = self.permits[task]
+        if self.used[tenant] >= 4:
+            raise PermissionError("tenant quota exhausted")
+        if attempt == 2:
+            if task not in self.late or self.retries[tenant]:
+                raise PermissionError("retry unavailable")
+            self.retries[tenant] += 1
+        elif task in self.seen:
+            raise PermissionError("duplicate dispatch")
+        self.used[tenant] += 1
+        self.seen.add(task)
+        if delay:
+            self.late.add(task)
 
     def identity(self):
         import ray
@@ -95,6 +142,10 @@ class ToolHarness:
             dataset = 0
         if producer != self.producer:
             raise ValueError("unexpected rollout actor")
+        if self.window is not None or dataset in range(18, 22):
+            if len(batch[2]) != 4:
+                raise PermissionError("quota dispatch requires four commands")
+            self.charge(dataset, ticket, delay, batch)
         trace = execute(batch, dataset)
         if delay:
             time.sleep(0.1)  # Simulate a late response after a completed tool call.

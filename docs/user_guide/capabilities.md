@@ -388,3 +388,20 @@ Report the known counterexample separately from the new windows. Reject on
 any per-window loss in total services or protected services. Command credit
 cannot override that guard. Both trials reuse the frozen model output and
 exercise actual Ray tool calls on one host. Neither grants strategic credit.
+
+### Capped tenant turns on a shared Harness
+
+Tables 18–21 pair groups into four services. Red owns pairs 0 and 2 and blue
+owns 1 and 3. Each tenant protects its first service. Freeze four dispatches
+of four commands per tenant, including at most one retry dispatch. The serial
+Ray Harness checks group ownership, batch digest, attempt and budget before
+execution. Compare draining one tenant's allowance first with alternating
+turns. Rotate starting tenant and policy order. Each tenant uses the same
+dependency rule. Reject a loss of complete or protected services for any
+tenant in any window, or more than one consecutive bypass for alternating turns.
+
+Count a bypass while the other tenant still has budget. Record both peak
+consecutive and cumulative bypasses. Sum peer lease duration separately as
+an observed cost, without a timing threshold. Neither measure is end-to-end
+latency. This is an application quota on synthetic work, with one trusted
+driver. It does not demonstrate security isolation or real customer SLAs.

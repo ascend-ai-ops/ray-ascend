@@ -103,6 +103,12 @@ def review(seq):
             costs["dependency_calls"] = sum(arm["calls"] for arm in trial["totals"].values())
             costs["all_sequence_calls"] += costs["dependency_calls"]
             costs["dependency_recommendation"] = trial["recommendation"]
+        if "quota" in seq:
+            quota = seq["quota"]
+            costs["quota_calls"] = sum(t["calls"] for arm in quota["totals"].values()
+                                       for t in arm.values())
+            costs["all_sequence_calls"] += costs["quota_calls"]
+            costs["quota_recommendation"] = quota["recommendation"]
         if "tenants" in seq:
             costs["tenant_calls"] = seq["tenants"]["calls"]
             costs["all_sequence_calls"] += costs["tenant_calls"]

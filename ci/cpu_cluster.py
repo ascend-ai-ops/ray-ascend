@@ -16,6 +16,7 @@ from cpu_control import DirectControl, UpdateReceipt, WeightChannel, freeze_trai
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import compare, evaluate_priority, evaluate_services
+from cpu_quota import compare_quota
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
 from cpu_tenants import ReceiptHolder, run as run_tenants
@@ -561,6 +562,11 @@ def train_sequence(learners, rollout, harness, slot):
     dependencies = evaluate_services(
         (producer, held), executor, invoke, time.monotonic_ns, dependency=True,
     )
+    quota = compare_quota(
+        (producer, held), executor, invoke, time.monotonic_ns,
+        lambda *args: ray.get(harness.open_window.remote(*args), timeout=10),
+        lambda: ray.get(harness.close_window.remote(), timeout=10),
+    )
     priority = evaluate_priority((producer, held), executor, invoke, time.monotonic_ns)
     assert ray.get(learner.sequence_checkpoint.remote())[:2] == held[:2]
     assert sum(calls.values()) == STEPS * COPIES * len(prompts(False))
@@ -570,6 +576,7 @@ def train_sequence(learners, rollout, harness, slot):
         "priority": priority,
         "services": services,
         "dependencies": dependencies,
+        "quota": quota,
         "direct_control": control,
         "publication": boundary,
         "resume": resume,

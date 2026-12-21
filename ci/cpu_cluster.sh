@@ -80,6 +80,7 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
         for name, total in trial["totals"].items():
             print(name, total, file=out)
         print("Regressions", trial["regressions"], trial["recommendation"], file=out)
+        print("\nPer-tenant quota and bypass counts", seq["quota"]["totals"], file=out)
         priority = seq["priority"]
         print("\nHeld-out synthetic tables, separate priority trial\n", file=out)
         print("|Policy|Calls|Expired|Retries|Succeeded|Protected|", file=out)

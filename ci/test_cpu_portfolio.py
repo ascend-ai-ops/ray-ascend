@@ -137,7 +137,7 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unrelated"):
             evaluate_services(workload(), "h", substitute, lambda: 0)
         with self.assertRaises(ValueError):
-            execute(workload()[1], 18)
+            execute(workload()[1], 22)
 
 
 class DependencyTests(unittest.TestCase):
