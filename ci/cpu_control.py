@@ -1,11 +1,12 @@
 """Same-learner control for JSON transport. No extra tool invocations."""
 
+from copy import deepcopy
 import hashlib
 
 import torch
 
 from cpu_sequence import STEPS, SequencePolicy, fingerprint
-from cpu_trajectory import encode, receipt_digest
+from cpu_trajectory import consume, encode, receipt_digest
 
 
 def adam_digest(policy):
@@ -20,6 +21,39 @@ def adam_digest(policy):
             h.update(encode([number, key, raw.dtype.str, raw.shape, raw.nbytes]))
             h.update(raw.tobytes())
     return h.hexdigest()
+
+
+class UpdateReceipt:
+    """Latest successful update in a serial learner. Never retry an unknown outcome."""
+
+    def __init__(self):
+        self.binding = None
+        self.result = None
+        self.state = None
+
+    @staticmethod
+    def snapshot(policy):
+        return policy.version, fingerprint(policy.model), adam_digest(policy)
+
+    def apply(self, policy, packet, authority):
+        before = policy.version
+        result = consume(policy, packet, *authority)
+        if not isinstance(result, tuple) or result[0] != "updated":
+            return result
+        if policy.version != before + 1:
+            raise RuntimeError("unexpected update count")
+        packet_hash = hashlib.sha256(packet).hexdigest()
+        self.state = self.snapshot(policy)
+        self.binding = authority, packet_hash
+        self.result = (*result, packet_hash)
+        return deepcopy(self.result)
+
+    def lookup(self, policy, authority, packet_hash):
+        if not self.binding or self.binding != (authority, packet_hash):
+            return None
+        if self.snapshot(policy) != self.state:
+            raise RuntimeError("model or optimizer changed after update")
+        return deepcopy(self.result), self.state
 
 
 class DirectControl:

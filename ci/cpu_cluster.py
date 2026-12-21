@@ -12,14 +12,14 @@ import ray
 import torch
 from torch import nn
 
-from cpu_control import DirectControl
+from cpu_control import DirectControl, UpdateReceipt
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
 from cpu_portfolio import compare, evaluate_priority
 from cpu_sequence import COPIES, LOGP_TOLERANCE, STEPS, SequencePolicy, prompts
 from cpu_shadow import review
 from cpu_tenants import run as run_tenants
-from cpu_trajectory import SCHEMA, consume, pack, receipt_digest
+from cpu_trajectory import SCHEMA, pack, receipt_digest
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
 from ray_ascend.site_plan import (
@@ -70,6 +70,7 @@ class Policy:
 @ray.remote(num_cpus=1, resources={"learner": 1}, max_restarts=0)
 class Learner(Policy):
     def sequence_train(self):
+        self.updates = UpdateReceipt()
         self.control = DirectControl(self.sequence)
         return self.control.train(self.sequence)
 
@@ -91,13 +92,14 @@ class Learner(Policy):
         self.receipt_hash = receipt_hash
 
     def sequence_update(self, packet):
-        result = consume(
-            self.sequence, packet, self.rollout_id, self.harness_id,
-            self.ticket, self.receipt_hash,
-        )
-        if isinstance(result, tuple) and result[0] == "updated":
-            return (*result, hashlib.sha256(packet).hexdigest())
-        return result
+        authority = self.rollout_id, self.harness_id, self.ticket, self.receipt_hash
+        return self.updates.apply(self.sequence, packet, authority)
+
+    def update_receipt(self, packet_hash, ticket, receipt_hash):
+        if (ticket, receipt_hash) != (self.ticket, self.receipt_hash):
+            return None
+        authority = self.rollout_id, self.harness_id, ticket, receipt_hash
+        return self.updates.lookup(self.sequence, authority, packet_hash)
 
     def supervised(self):
         # Warm start on a proxy for the eventual reward, using only feature 1.
@@ -302,6 +304,36 @@ def leased_call(slot, harness, task, batch, *, inject_timeout=False):
     raise TimeoutError("no timely tool response")
 
 
+def reconcile_update(learner, packet, packet_hash, ticket, receipt_hash, version):
+    """Lose only the acknowledgement. Query the live learner using independent metadata."""
+    def lookup(key):
+        return ray.get(learner.update_receipt.remote(key, ticket, receipt_hash), timeout=10)
+
+    if lookup(packet_hash) is not None:
+        raise RuntimeError("premature update receipt")
+    ref = learner.sequence_update.remote(packet)
+    ready, _ = ray.wait([ref], timeout=15)
+    if not ready:
+        raise RuntimeError("unknown learner outcome")
+    del ready, ref  # Drop the result without ray.get.
+    other = ("0" if packet_hash[0] != "0" else "1") + packet_hash[1:]
+    if lookup(other) is not None:
+        raise RuntimeError("unrelated update receipt")
+    recovered = lookup(packet_hash)
+    if recovered is None:
+        raise RuntimeError("unconfirmed update, stop before sync")
+    result, (after, weights, adam) = recovered
+    if after != version + 1 or result[-1] != packet_hash:
+        raise RuntimeError("update receipt mismatch")
+    # Inject a duplicate delivery after confirmation, never on an unknown outcome.
+    duplicate = ray.get(learner.sequence_update.remote(packet), timeout=10)
+    if duplicate != "stale" or lookup(packet_hash) != recovered:
+        raise RuntimeError("duplicate changed committed state")
+    audit = dict(task=ticket[0], attempt=ticket[1], packet=packet_hash, version=after,
+                 weights=weights, adam=adam, duplicate=duplicate, unrelated="denied")
+    return result, audit
+
+
 def train_sequence(learner, rollout, harness, slot):
     initial = ray.get(rollout.sequence_eval.remote())
     start, end = ray.get(learner.sequence_train.remote())
@@ -314,6 +346,7 @@ def train_sequence(learner, rollout, harness, slot):
     rewarded = 0
     errors = []
     transfers = []
+    receipts = []
     for step in range(STEPS):
         batch, behavior = rollout.sequence_sample.remote()
         response, late, ticket = leased_call(
@@ -350,9 +383,14 @@ def train_sequence(learner, rollout, harness, slot):
             )
             assert rejected == "invalid_behavior"
             assert ray.get(learner.sequence_checkpoint.remote())[:2] == before
-        result, counts, successes, error, imported_digest = ray.get(
-            learner.sequence_update.remote(packet)
-        )
+        if step in (0, 7, 15):
+            outcome, audit = reconcile_update(
+                learner, packet, batch_digest, ticket, expected_receipt, model_version,
+            )
+            receipts.append(audit)
+        else:
+            outcome = ray.get(learner.sequence_update.remote(packet))
+        result, counts, successes, error, imported_digest = outcome
         assert result == "updated"
         assert imported_digest == batch_digest
         # Use the original objects. Never derive the reference from the wire payload.
@@ -406,6 +444,7 @@ def train_sequence(learner, rollout, harness, slot):
         "portfolio": portfolio,
         "priority": priority,
         "direct_control": control,
+        "acknowledgements": {"schema": "cpu-update-ack/v1", "records": receipts},
         "transport": {"schema": SCHEMA, "batches": transfers},
         "behavior": {
             "schema": "cpu-behavior/v1",

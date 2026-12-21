@@ -307,3 +307,17 @@ groups against the successor identity, including peer progress during blue's
 timeout. The 40-call budget is unchanged. The volatile receipt holder and
 driver must survive. This controlled process exit does not test a power loss,
 a network partition, or exactly-once effects on an external system.
+
+### Lost training acknowledgements
+
+At batches 0, 7 and 15 the driver waits for completion and deliberately drops
+the learner reply. Recover the original counts and rewards from the live serial
+learner using the independently exported packet digest and the current producer,
+executor, ticket and receipt binding. Missing evidence stops synchronization.
+An unrelated digest must return no result. Only after confirmation, inject a
+duplicate and require stale rejection with unchanged model and Adam state.
+Compare both digests with the independent direct path before accepting the run.
+
+This single-entry cache is valid only while the same learner and binding are
+current. This test covers acknowledgement loss, not learner or host failure.
+No extra samples, tools or optimizer steps are budgeted for recovery.
