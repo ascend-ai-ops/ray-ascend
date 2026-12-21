@@ -51,6 +51,13 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
             row = seq[stage]
             matched = f"{row['exact_matches']}/{seq['held_out']}"
             print(f"|{stage}|{matched}|{row['expected_reward']:.4f}|", file=out)
+        probe = seq["batching"]
+        print("\nGreedy CPU decoding, 32 identical prompts per pass. Actor wall time only.", file=out)
+        print("Warmups excluded. Repeated timings are diagnostics, not a speedup claim.\n", file=out)
+        print("|Batch|Generate calls|Forward calls|Wall ns|\n|---|---|---|---|", file=out)
+        for row in probe["samples"][probe["warmup_passes"]:]:
+            print("|" + "|".join(map(str, row)) + "|", file=out)
+        print(file=out)
         control = seq["direct_control"]
         print("\nDirect vs serialized: matching model versions",
               len(control["checkpoints"]), file=out)

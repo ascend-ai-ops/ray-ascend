@@ -12,6 +12,7 @@ import ray
 import torch
 from torch import nn
 
+import cpu_batching
 from cpu_control import DirectControl, UpdateReceipt, WeightChannel, freeze_training, restore_training
 from cpu_harness import VERSION, ToolHarness, verify
 from cpu_lease import ToolSlot
@@ -192,6 +193,11 @@ class Rollout(Policy):
         payload = pack(request, response, behavior)
         return payload, (len(payload), request[1][0], hashlib.sha256(payload).hexdigest())
 
+    def batch_probe(self):
+        return cpu_batching.measure(
+            self.sequence, self.identity(), ray.get_runtime_context().get_node_id()
+        )
+
     def held_commands(self):
         batch, _ = self.sequence.sample(held_out=True)
         return self.identity(), batch
@@ -310,6 +316,8 @@ def verify_sequence(learners, rollout, workers):
     assert tenants["calls"] == 40 and identity not in tenants["actors"].values()
     assert ray.get(learner.sequence_checkpoint.remote())[:2] == shared[1][:2]
     result["tenants"] = tenants
+    report = ray.get(rollout.batch_probe.remote(), timeout=30)
+    result["batching"] = cpu_batching.verify(report, workers[1], result["portfolio"]["manifest"])
     return result
 
 
