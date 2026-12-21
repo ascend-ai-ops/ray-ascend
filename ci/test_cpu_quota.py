@@ -107,6 +107,9 @@ class QuotaTests(unittest.TestCase):
         from cpu_metrics import decode
 
         sample = "ascend_ops_quota_active_leases 0\n"
-        for invalid in (sample, sample * 2, "ascend_ops_quota_active_leases NaN\n"):
+        for invalid in (sample, sample * 2):
             with self.assertRaises(ValueError):
                 decode(invalid)
+        for value in ("NaN", "+Inf", "1.5", "-1", "257"):
+            with self.assertRaisesRegex(ValueError, "invalid quota sample"):
+                decode(f"ascend_ops_quota_active_leases {value}\n")

@@ -1,7 +1,6 @@
 """Loopback Prometheus contract for the serial CPU quota experiment."""
 
 from http.client import HTTPConnection, HTTPException
-from math import isfinite
 from time import monotonic_ns
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, start_http_server
@@ -20,7 +19,7 @@ def decode(text):
             if sample.name.endswith("_created"):
                 continue
             value = sample.value
-            if not isfinite(value) or not value.is_integer() or value < 0:
+            if not 0 <= value <= 256 or int(value) != value:
                 raise ValueError("invalid quota sample")
             key = sample.name, tuple(sorted(sample.labels.items()))
             if key in values:
