@@ -8,7 +8,7 @@ from unittest.mock import patch
 from cpu_harness import execute
 from cpu_lease import ToolSlot
 from cpu_recovery import controller, transition
-from cpu_tenants import Admission, ScopedTools, accept, grants
+from cpu_tenants import Admission, ReceiptHolder, ScopedTools, accept, grants
 from test_cpu_portfolio import workload
 
 
@@ -100,6 +100,34 @@ class TenantTests(unittest.TestCase):
         self.assertEqual(self.actor.reconcile(ticket, "authority"), ("unknown", None, None))
         self.assertIsNone(self.actor.invoke(ticket, key))
         self.assertFalse(self.actor.fences)
+
+
+class ReceiptTests(unittest.TestCase):
+    def test_holder_scope_and_write_once(self):
+        holder = ReceiptHolder("read")
+        ticket = ("red/1", 1, "one")
+        receipt = ("old", ticket, [], 1, 2)
+        self.assertFalse(holder.put("write", receipt))
+        self.assertFalse(holder.arm("write", "write", "old", ticket))
+        self.assertTrue(holder.arm("read", "write", "old", ticket))
+        self.assertFalse(holder.arm("read", "next", "new", ticket))
+        self.assertFalse(holder.put("other", receipt))
+        self.assertFalse(holder.put("write", ("new", *receipt[1:])))
+        self.assertFalse(holder.put("write", ("old", ("red/1", 1, "two"), [], 1, 2)))
+        self.assertTrue(holder.put("write", receipt))
+        self.assertFalse(holder.put("write", receipt))
+        self.assertIsNone(holder.seal("write", "old", ticket))
+        self.assertIsNone(holder.seal("read", "new", ticket))
+        self.assertEqual(holder.seal("read", "old", ticket), receipt)
+        self.assertEqual(holder.seal("read", "old", ticket), receipt)
+
+    def test_unknown_outcome_stays_sealed(self):
+        holder = ReceiptHolder("read")
+        ticket = ("red/1", 1, "one")
+        self.assertTrue(holder.arm("read", "write", "old", ticket))
+        self.assertIsNone(holder.seal("read", "old", ticket))
+        self.assertFalse(holder.put("write", ("old", ticket, [], 1, 2)))
+        self.assertIsNone(holder.seal("read", "old", ticket))
 
 
 class AdmissionTests(unittest.TestCase):

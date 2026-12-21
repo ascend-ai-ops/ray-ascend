@@ -291,3 +291,19 @@ Only synthetic, read-only tools run in this exercise. Actor-local records are
 volatile and scoped to the trial. The faults are injected at the driver, with
 no network partition, actor restart or external side effect. The report only
 retains decisions and counts. No new retries or strategic credit are added.
+
+### Replacing a tenant executor after losing its reply
+
+For red group 1, store a terminal receipt with a separate Ray actor, then
+exit the executor process before replying. Require the driver to observe actor
+loss. A separate reader capability seals the record bound to the original
+executor and live ticket. Verify its trace under that lease before rotating
+the actor identity. Without a matching record, fail the trial and do not
+reissue the work. Reject late writes and a read with the writer capability.
+
+The successor receives only red groups 2 and 3, each with a fresh key. Deny
+both replay of group 1 and the old key for group 2. Check the two remaining
+groups against the successor identity, including peer progress during blue's
+timeout. The 40-call budget is unchanged. The volatile receipt holder and
+driver must survive. This controlled process exit does not test a power loss,
+a network partition, or exactly-once effects on an external system.

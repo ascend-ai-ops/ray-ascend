@@ -88,6 +88,36 @@ def verify_refusal(gate, task):
         raise RuntimeError("paused tenant admitted work")
 
 
+class ReceiptHolder:
+    """One volatile receipt, in a separate actor process."""
+
+    def __init__(self, reader):
+        self.reader = reader
+        self.binding = None
+        self.result = None
+        self.sealed = False
+
+    def arm(self, reader, writer, executor, ticket):
+        if reader != self.reader or self.binding is not None or reader == writer:
+            return False
+        self.binding = (writer, executor, ticket)
+        return True
+
+    def put(self, writer, receipt):
+        if self.sealed or self.result is not None or self.binding is None:
+            return False
+        if (writer, receipt[0], receipt[1]) != self.binding:
+            return False
+        self.result = receipt
+        return True
+
+    def seal(self, reader, executor, ticket):
+        if reader != self.reader or not self.binding or self.binding[1:] != (executor, ticket):
+            return None
+        self.sealed = True
+        return self.result
+
+
 class ScopedTools:
     """Receive only one tenant's approved work and one-use attempt keys."""
 
@@ -132,6 +162,15 @@ class ScopedTools:
         ctx = ray.get_runtime_context()
         return ctx.get_actor_id(), ctx.get_node_id()
 
+    def save_then_exit(self, ticket, key, holder, writer):
+        import ray
+
+        receipt = self.invoke(ticket, key)
+        if receipt is None or not ray.get(holder.put.remote(writer, receipt), timeout=5):
+            raise RuntimeError("missing handoff acknowledgement")
+        # Terminate this synthetic executor before the driver sees a reply.
+        ray.actor.exit_actor()
+
     def invoke(self, ticket, key):
         if not self.valid(ticket):
             return None
@@ -166,7 +205,7 @@ def accept(slot, ledger, receipt):
     status = slot.finish(ticket, actor, len(rewards))
     if status != ("expired" if delay == SLOW_MS else "returned"):
         raise ValueError("unexpected tenant timeout")
-    return dict(slot.events[-1], start=start, end=end, delay_ms=delay,
+    return dict(slot.events[-1], executor=actor, start=start, end=end, delay_ms=delay,
                 success=sum(rewards) if status == "returned" else 0)
 
 
@@ -243,7 +282,59 @@ def recover_delivery(ray, actor, ticket, key, authority, foreign, drop_request):
     return receipt, audit
 
 
-def exercise(ray, actors, slots, ledgers, authorities):
+def handoff(ray, kind, node, actors, ledgers, authorities, gate):
+    """Lose red's executor after group 1 and give only future groups to its successor."""
+    original = actors["red"]
+    slot = gate.slot
+    ledger = ledgers["red"]
+    previous = slot.executor
+    reader, writer = uuid4().hex, uuid4().hex
+    store = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(ReceiptHolder)
+    holder = store.remote(reader)
+    try:
+        ticket = gate.issue("red/1", 10000)
+        if not ray.get(holder.arm.remote(reader, writer, previous, ticket), timeout=10):
+            raise RuntimeError("cannot arm receipt holder")
+        key = ledger[ticket[:2]][0]
+        try:
+            ray.get(original.save_then_exit.remote(ticket, key, holder, writer), timeout=10)
+        except ray.exceptions.RayActorError:
+            pass
+        else:
+            raise RuntimeError("expected executor loss")
+        if ray.get(holder.seal.remote(writer, previous, ticket), timeout=5) is not None:
+            raise RuntimeError("writer obtained recovery rights")
+        receipt = ray.get(holder.seal.remote(reader, previous, ticket), timeout=5)
+        if receipt is None:
+            raise RuntimeError("outcome unknown, keep lease blocked")
+        if ray.get(holder.put.remote(writer, receipt), timeout=5):
+            raise RuntimeError("retired writer accepted")
+        event = accept(slot, ledger, receipt)
+    finally:
+        ray.kill(holder, no_restart=True)
+
+    if slot.active is not None or event["status"] != "returned":
+        raise RuntimeError("unresolved handoff")
+    remaining = [("red/2", 1), ("red/3", 1)]
+    fresh = {k: (uuid4().hex, *ledger[k][1:]) for k in remaining}
+    old_key = ledger[remaining[0]][0]
+    authorities["red"] = uuid4().hex
+    successor = actors["red"] = kind.remote(fresh, authorities["red"])
+    current, placement = ray.get(successor.identity.remote(), timeout=30)
+    if current == previous or placement != node:
+        raise RuntimeError("invalid successor")
+    for probe, token in ((ticket, key), (("red/2", 1, "stale"), old_key)):
+        if ray.get(successor.invoke.remote(probe, token), timeout=5) is not None:
+            raise RuntimeError("stale execution accepted")
+    ledger.update(fresh)
+    slot.executor = current
+    return event, dict(schema="cpu-handoff/v1", task=ticket[0], previous=previous,
+                       current=current, node=placement, lost_reply=True,
+                       sealed=True, writer_denied=True, denied_attempts=2)
+
+
+def exercise(ray, actors, slots, ledgers, authorities, kind, node):
+    transfer = None
     delivery = {}
     events = {t: [] for t in TENANTS}
     recovery = {}
@@ -306,8 +397,12 @@ def exercise(ray, actors, slots, ledgers, authorities):
             ray, actors[slow], ticket, key, authorities[slow], authorities[fast], wave == 0,
         )
         events[slow].append(accept(slots[slow], ledgers[slow], receipt))
-        receive(slow, launch(slow, group + 1))
-    return events, {t: gates[t].audit for t in TENANTS}, recovery, delivery
+        if wave == 0:
+            event, transfer = handoff(ray, kind, node, actors, ledgers, authorities, gate)
+            events[slow].append(event)
+        else:
+            receive(slow, launch(slow, group + 1))
+    return events, {t: gates[t].audit for t in TENANTS}, recovery, delivery, transfer
 
 
 def run(shared, node):
@@ -325,7 +420,9 @@ def run(shared, node):
         if len({v[0] for v in ids.values()}) != 2 or any(v[1] != node for v in ids.values()):
             raise ValueError("unexpected tenant placement")
         slots = {t: ToolSlot(ids[t][0]) for t in TENANTS}
-        events, audit, recovery, delivery = exercise(ray, actors, slots, ledgers, authorities)
+        events, audit, recovery, delivery, transfer = exercise(
+            ray, actors, slots, ledgers, authorities, kind, node,
+        )
         if any(slot.active is not None for slot in slots.values()):
             raise RuntimeError("unresolved tenant lease")
     finally:
@@ -337,6 +434,7 @@ def run(shared, node):
             raise RuntimeError("tenant capacity still reserved")
         time.sleep(0.2)
     return {
+        "handoff": transfer,
         "delivery": {"schema": "cpu-delivery/v1", "audit": delivery},
         "recovery": {"schema": "cpu-restart/v1", "audit": recovery},
         "admission": {"schema": "cpu-drain/v1", "audit": audit},
