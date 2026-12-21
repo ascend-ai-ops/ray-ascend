@@ -567,6 +567,9 @@ def train_sequence(learners, rollout, harness, slot):
         lambda *args: ray.get(harness.open_window.remote(*args), timeout=10),
         lambda: ray.get(harness.close_window.remote(), timeout=10),
     )
+    sandbox = ray.get(harness.sandbox_report.remote(), timeout=10)
+    assert sandbox["active"] == 0 and len(sandbox["leases"]) == 64
+    assert sum(row[5] for row in sandbox["leases"]) == 256
     priority = evaluate_priority((producer, held), executor, invoke, time.monotonic_ns)
     assert ray.get(learner.sequence_checkpoint.remote())[:2] == held[:2]
     assert sum(calls.values()) == STEPS * COPIES * len(prompts(False))
@@ -577,6 +580,7 @@ def train_sequence(learners, rollout, harness, slot):
         "services": services,
         "dependencies": dependencies,
         "quota": quota,
+        "sandbox": sandbox,
         "direct_control": control,
         "publication": boundary,
         "resume": resume,

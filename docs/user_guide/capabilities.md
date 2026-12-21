@@ -405,3 +405,23 @@ consecutive and cumulative bypasses. Sum peer lease duration separately as
 an observed cost, without a timing threshold. Neither measure is end-to-end
 latency. This is an application quota on synthetic work, with one trusted
 driver. It does not demonstrate security isolation or real customer SLAs.
+
+### Process leases for quota work
+
+Inside the existing worker container, each quota dispatch uses a fresh
+Python child for four allowlisted commands. The Harness debits the tenant
+before spawn. The child receives bounded synthetic input in a temporary
+working directory and a minimal environment. It has CPU time, regular file
+output and core dump limits. The entry point is fixed. The process lease
+remains held until the parent has waited for the child and removed its
+working directory. Only then can a verified late response authorize retry.
+
+For the predeclared delayed cases the child flushes its result, then holds
+the lease. Interrupt the child during that hold, retain the original cost,
+and give no task credit for its expired response. Check all 64 leases against
+window order, ticket attempts, tenant debits and exit codes. No additional
+commands enter the comparison. A missing result does not authorize a retry.
+
+This is a lifecycle test for a local process backend, not a security boundary
+for hostile programs. It neither creates VMs nor provisions per-tenant
+containers. Host failure and arbitrary tool execution are outside its scope.

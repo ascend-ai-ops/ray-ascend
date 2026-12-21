@@ -77,6 +77,9 @@ class ToolHarness:
     """One Ray actor with no model state or access to a generic command runner."""
 
     def __init__(self, producer):
+        from cpu_sandbox import ProcessSandbox
+
+        self.sandbox = ProcessSandbox()
         self.producer = producer
         self.window = None
         self.closed = set()
@@ -103,7 +106,7 @@ class ToolHarness:
         self.window = None
         return self.used.copy(), self.retries.copy()
 
-    def charge(self, table, ticket, delay, batch):
+    def charge(self, table, ticket, batch):
         from cpu_portfolio import digest
 
         task, attempt, _ = ticket
@@ -123,8 +126,12 @@ class ToolHarness:
             raise PermissionError("duplicate dispatch")
         self.used[tenant] += 1
         self.seen.add(task)
-        if delay:
-            self.late.add(task)
+        return self.used[tenant]
+
+    def sandbox_report(self):
+        if self.window is not None:
+            raise RuntimeError("cannot report during an active window")
+        return self.sandbox.report()
 
     def identity(self):
         import ray
@@ -145,8 +152,35 @@ class ToolHarness:
         if self.window is not None or dataset in range(18, 22):
             if len(batch[2]) != 4:
                 raise PermissionError("quota dispatch requires four commands")
-            self.charge(dataset, ticket, delay, batch)
-        trace = execute(batch, dataset)
-        if delay:
-            time.sleep(0.1)  # Simulate a late response after a completed tool call.
+            charge = self.charge(dataset, ticket, batch)
+            trace = self.sandbox.run(ticket, batch, dataset, delay, charge)
+            verify(batch, trace, batch[2], dataset)
+            if delay:
+                self.late.add(ticket[0])
+        else:
+            trace = execute(batch, dataset)
+            if delay:
+                time.sleep(0.1)  # Simulate a late response after a completed tool call.
         return self.identity()[0], trace, ticket
+
+
+def process_worker():
+    """Read one bounded synthetic request from the parent process."""
+    import json
+    import resource
+    import sys
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
+    nonce, batch, table, delay = json.loads(sys.stdin.buffer.read(4096))
+    if type(table) is not int or table not in range(18, 22) or len(batch[2]) != 4:
+        raise ValueError("outside quota sandbox")
+    trace = execute(batch, table)
+    print(json.dumps([nonce, trace], allow_nan=False), flush=True)
+    if delay:
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    process_worker()
