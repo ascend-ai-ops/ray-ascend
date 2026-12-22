@@ -54,6 +54,16 @@ if "GITHUB_STEP_SUMMARY" in os.environ:
         peer = seq["peer_monitor"]
         print("Head-to-worker scrape decisions across eight quota windows:", file=out)
         print(" → ".join(peer["decisions"]), file=out)
+        from statistics import median
+        windows = seq["load_trial"]["windows"]
+        print("\n### Closed bursts · median of six window P95s (µs)\n", file=out)
+        print("|Phase|Arm|Queue|First token proxy|Complete|", file=out)
+        print("|---|---|---|---|---|", file=out)
+        for phase in ("steady", "peak", "return"):
+            for arm in ("fixed4", "fixed16", "switch"):
+                rows = [w["p95_ns"] for w in windows if w["phase"] == phase and w["arm"] == arm]
+                values = [str(round(median(col)/1000, 1)) for col in zip(*rows)]
+                print("|" + "|".join([phase, arm] + values) + "|", file=out)
         probe = seq["batching"]
         print("\nGreedy CPU decoding, 32 identical prompts per pass. Actor wall time only.", file=out)
         print("Warmups excluded. Repeated timings are diagnostics, not a speedup claim.\n", file=out)
