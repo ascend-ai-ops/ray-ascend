@@ -9,6 +9,7 @@ COPY tests/__init__.py tests/test_capabilities.py tests/test_actor_survey.py tes
 COPY ci/cpu_runtime.py ci/test_cpu_runtime.py .
 COPY ci/cpu_load.py ci/test_cpu_load.py .
 COPY ci/cpu_batching.py ci/test_cpu_batching.py .
+COPY ci/cpu_last_query.py ci/test_cpu_last_query.py .
 COPY ci/cpu_cluster.py ci/cpu_sequence.py ci/test_cpu_sequence.py .
 COPY ci/cpu_sandbox.py ci/cpu_harness.py ci/test_cpu_harness.py .
 COPY ci/cpu_lease.py ci/test_cpu_lease.py .
@@ -19,4 +20,4 @@ COPY ci/cpu_portfolio.py ci/test_cpu_portfolio.py .
 COPY ci/cpu_trajectory.py ci/test_cpu_trajectory.py .
 COPY ci/cpu_control.py ci/test_cpu_control.py .
 COPY ci/cpu_recovery.py ci/cpu_tenants.py ci/test_cpu_tenants.py .
-RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_harness test_cpu_lease test_cpu_shadow test_cpu_portfolio test_cpu_quota test_cpu_trajectory test_cpu_control test_cpu_tenants test_cpu_batching test_cpu_peer test_cpu_load test_cpu_runtime
+RUN python -m unittest -v tests.test_capabilities tests.test_actor_survey tests.test_site_plan test_cpu_sequence test_cpu_last_query test_cpu_harness test_cpu_lease test_cpu_shadow test_cpu_portfolio test_cpu_quota test_cpu_trajectory test_cpu_control test_cpu_tenants test_cpu_batching test_cpu_peer test_cpu_load test_cpu_runtime
