@@ -671,8 +671,8 @@ def inspect_site():
     now = time.time_ns() // 1_000_000
     checks = {}
     for snapshot in (live, fixture):
-        scope = frozenset(n.key for n in snapshot.nodes)
-        grant = Grant(goal.site, goal.tenant, scope, observed + 60000)
+        visible_nodes = frozenset(n.key for n in snapshot.nodes)
+        grant = Grant(goal.site, goal.tenant, visible_nodes, observed + 60000)
         cases = {
             "normal": (grant, goal, now),
             "shortfall": (grant, replace(goal, learner_cpu=2), now),
