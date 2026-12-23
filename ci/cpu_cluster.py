@@ -27,6 +27,7 @@ from cpu_tenants import ReceiptHolder, run as run_tenants
 from cpu_trajectory import SCHEMA, pack, receipt_digest
 from ray_ascend.actor_survey import ActorSurvey
 from ray_ascend.capabilities import snapshot
+from ray_ascend.workload_fit import Contract, advise, allocation_for, scope
 from ray_ascend.site_plan import (
     Goal,
     Grant,
@@ -682,7 +683,28 @@ def inspect_site():
         outcomes = {k: plan(snapshot, *args) for k, args in cases.items()}
         assert all(not v["execution_authorized"] for v in outcomes.values())
         assert all(not v["placement"] for k, v in outcomes.items() if k != "normal")
+        # These counts are fixtures. Only the Ray inventory is measured here.
+        contract = Contract("ci-v1", 1800, 100, 180, 20_000_000, 30_000)
+        bundle = allocation_for(snapshot, goal, outcomes["normal"]["placement"])
+        row = dict(scope=scope(contract, bundle), observed_ms=observed, steps=100,
+                   batches=180, timely=180, p95_ns=20_000_000)
+        fit = {
+            name: advise(snapshot, grant, goal, now, contract, sample)
+            for name, sample in (
+                ("ok", row), ("late", dict(row, timely=179)), ("low", dict(row, steps=99)),
+                ("missing", None), ("changed", dict(row, scope="old")),
+            )
+        }
+        fit["revoked"] = advise(snapshot, replace(grant, expires_ms=now), goal, now, contract, row)
+        assert fit["ok"]["placement"] == outcomes["normal"]["placement"]
+        assert all(not item["execution_authorized"] for item in fit.values())
+        assert {k: v["reason"] for k, v in fit.items()} == {
+            "ok": "joint_fit", "late": "service_shortfall", "low": "training_shortfall",
+            "missing": "missing_or_invalid", "changed": "different_scope", "revoked": "unauthorized",
+        }
+        assert not any(item["placement"] for k, item in fit.items() if k != "ok")
         checks[snapshot.source] = {
+            "workload_fixture": fit,
             "decisions": {k: v["reason"] for k, v in outcomes.items()},
             "placement": outcomes["normal"]["placement"],
         }
